@@ -20,7 +20,7 @@ import (
 	v1 "github.com/spectrum-labs-tech/hospitium-protocol/v1"
 )
 
-var services = []string{v1.ServiceCast, v1.ServiceADBConnect, v1.ServiceADBPairing}
+var services = []string{v1.ServiceCast, v1.ServiceAndroidTVRemote, v1.ServiceADBConnect, v1.ServiceADBPairing}
 
 var mdnsGroup = &net.UDPAddr{IP: net.IPv4(224, 0, 0, 251), Port: 5353}
 
@@ -201,7 +201,8 @@ func (r *records) missing() []dnsmessage.Question {
 }
 
 // tvs merges what was learned into one entry per address: a TV advertising Cast and wireless
-// debugging is one TV. Cast devices without video output (speakers) are left out.
+// debugging is one TV. Cast devices without video output (speakers) are left out, and each entry
+// says what kind of device it is: an Android TV or Google TV, or a screen that only casts.
 func (r *records) tvs(now time.Time) []v1.DiscoveredTV {
 	byIP := map[string]*v1.DiscoveredTV{}
 	var order []string
@@ -237,6 +238,14 @@ func (r *records) tvs(now time.Time) []v1.DiscoveredTV {
 					tv.Key = "cast:" + id
 				}
 				tv.Name, tv.Model = txt["fn"], txt["md"]
+			case v1.ServiceAndroidTVRemote:
+				// The instance name is the TV's own name; Cast's, when there is one, wins.
+				if tv.Name == "" {
+					tv.Name = label
+				}
+				if tv.Key == "" {
+					tv.Key = "atv:" + label
+				}
 			case v1.ServiceADBConnect:
 				tv.ADBPort = sv.port
 			}
@@ -251,9 +260,23 @@ func (r *records) tvs(now time.Time) []v1.DiscoveredTV {
 		if len(out) == v1.MaxDiscovered {
 			break
 		}
-		out = append(out, *byIP[addr])
+		tv := byIP[addr]
+		tv.Kind = kind(tv.Services)
+		out = append(out, *tv)
 	}
 	return out
+}
+
+// kind tells an Android TV or Google TV, which a hub can manage, from a screen that only casts
+// (an older Chromecast, a smart display), which has no ADB. Every Android TV runs the TV remote
+// service; seeing that or wireless debugging settles it.
+func kind(services []string) string {
+	for _, s := range services {
+		if s == v1.ServiceAndroidTVRemote || s == v1.ServiceADBConnect || s == v1.ServiceADBPairing {
+			return v1.DiscoveredKindTV
+		}
+	}
+	return v1.DiscoveredKindCast
 }
 
 // hasVideo reads the Cast capability bitmask ("ca"); bit 0 is video out. A device that doesn't say

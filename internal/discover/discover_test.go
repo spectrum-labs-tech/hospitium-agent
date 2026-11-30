@@ -95,10 +95,10 @@ func TestMergesWhatTVsAdvertise(t *testing.T) {
 	}
 	lr := tvs[0]
 	if lr.Key != "cast:1a2b3c" || lr.Name != "Living Room TV" || lr.Model != "Chromecast HD" || lr.Address != "10.0.50.30" ||
-		lr.ADBPort != 37099 || len(lr.Services) != 2 || !lr.SeenAt.Equal(now) {
+		lr.ADBPort != 37099 || len(lr.Services) != 2 || !lr.SeenAt.Equal(now) || lr.Kind != v1.DiscoveredKindTV {
 		t.Fatalf("living room: %+v", lr)
 	}
-	if p := tvs[1]; p.Key != "adb:adb-serial2" || p.Address != "10.0.50.31" || p.ADBPort != 0 || p.Services[0] != v1.ServiceADBPairing {
+	if p := tvs[1]; p.Key != "adb:adb-serial2" || p.Address != "10.0.50.31" || p.ADBPort != 0 || p.Services[0] != v1.ServiceADBPairing || p.Kind != v1.DiscoveredKindTV {
 		t.Fatalf("pairing-only TV: %+v", p)
 	}
 }
@@ -146,5 +146,56 @@ func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// What a home network really advertises (observed 2026-11-30, names changed): a Google TV Streamer
+// is the only one a hub can manage. It alone runs the TV remote service; the Chromecast Ultra and
+// the smart display only cast.
+func TestTellsTVsFromScreensThatOnlyCast(t *testing.T) {
+	t.Parallel()
+	r := newRecords()
+	cast := func(inst, host string, ip byte, txt ...string) {
+		t.Helper()
+		full := inst + "._googlecast._tcp.local."
+		must(t, r.add(newResponse(t).ptr("_googlecast._tcp.local.", full).srv(full, host, 8009).txt(full, txt...).
+			a(host, [4]byte{10, 0, 50, ip}).bytes()))
+	}
+	cast("Streamer", "streamer.local.", 14, "id=s1", "fn=Living Room TV", "md=Google TV Streamer", "ca=464901")
+	must(t, r.add(newResponse(t).
+		ptr("_androidtvremote2._tcp.local.", "Living Room TV._androidtvremote2._tcp.local.").
+		srv("Living Room TV._androidtvremote2._tcp.local.", "streamer.local.", 6466).bytes()))
+	cast("Ultra", "ultra.local.", 8, "id=u1", "fn=Bedroom Chromecast", "md=Chromecast Ultra", "ca=201221")
+	cast("Hub", "hub.local.", 57, "id=h1", "fn=Kitchen display", "md=Google Nest Hub", "ca=231941")
+	cast("Clock", "clock.local.", 25, "id=c1", "fn=Alarm clock", "md=Lenovo CD-4N341Y", "ca=207364") // no video out
+	// An Android TV with Cast switched off still runs the remote service.
+	must(t, r.add(newResponse(t).
+		ptr("_androidtvremote2._tcp.local.", "Den TV._androidtvremote2._tcp.local.").
+		srv("Den TV._androidtvremote2._tcp.local.", "den.local.", 6466).
+		a("den.local.", [4]byte{10, 0, 50, 60}).bytes()))
+
+	got := map[string]v1.DiscoveredTV{}
+	for _, tv := range r.tvs(time.Now()) {
+		got[tv.Address] = tv
+	}
+	want := map[string]struct{ kind, key string }{
+		"10.0.50.14": {v1.DiscoveredKindTV, "cast:s1"},
+		"10.0.50.8":  {v1.DiscoveredKindCast, "cast:u1"},
+		"10.0.50.57": {v1.DiscoveredKindCast, "cast:h1"},
+		"10.0.50.60": {v1.DiscoveredKindTV, "atv:den tv"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("found %d devices, want %d: %+v", len(got), len(want), got)
+	}
+	for addr, w := range want {
+		if g := got[addr]; g.Kind != w.kind || g.Key != w.key {
+			t.Errorf("%s: kind %q key %q, want %q %q", addr, g.Kind, g.Key, w.kind, w.key)
+		}
+	}
+	if n := got["10.0.50.14"].Name; n != "Living Room TV" {
+		t.Errorf("the streamer's name: %q, want Cast's", n)
+	}
+	if n := got["10.0.50.60"].Name; n == "" {
+		t.Error("a TV known only by its remote service has no name")
 	}
 }
