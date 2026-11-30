@@ -52,6 +52,9 @@ type Device interface {
 	// hardware-verified or simulated.
 	Driver() string
 	Connect(ctx context.Context) error
+	// Disconnect drops the connection, which takes down an unanswered "Allow debugging?" prompt
+	// and stops the transport reconnecting on its own.
+	Disconnect(ctx context.Context) error
 	Info(ctx context.Context) (Info, error)
 	// PackageVersions returns versionCode for each installed package in pkgs.
 	// Missing packages are absent from the map.

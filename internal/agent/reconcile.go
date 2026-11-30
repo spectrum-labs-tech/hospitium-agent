@@ -42,7 +42,7 @@ func reconcileDevice(ctx context.Context, dev tv.Device, a v1.DeviceAssignment, 
 		reason := "Unreachable"
 		if errors.Is(err, tv.ErrUnauthorized) {
 			reason = "ADBUnauthorized"
-			err = fmt.Errorf("%w: accept the 'Allow debugging?' prompt on the TV with the remote", err)
+			err = fmt.Errorf("%w: someone at the TV has to approve this hub (\"Fix this TV\" in Hospitium, then accept 'Allow debugging?' with the remote)", err)
 			st.LastError = err.Error()
 		}
 		st.Conditions = append(st.Conditions, cond("Reachable", st.Reachable, reason, err.Error()))

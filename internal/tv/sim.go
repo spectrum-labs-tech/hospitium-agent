@@ -84,6 +84,13 @@ func (s *SimTV) Address() string { return s.Addr }
 // Driver names this driver in the protocol.
 func (s *SimTV) Driver() string { return v1.DriverSimulator }
 
+func (s *SimTV) Disconnect(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Calls = append(s.Calls, "disconnect")
+	return nil
+}
+
 func (s *SimTV) Connect(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

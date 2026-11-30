@@ -294,15 +294,14 @@ func TestTVRebootAndADBAuthorization(t *testing.T) {
 		t.Fatalf("expected unauthorized guidance: %+v", st)
 	}
 
+	// Someone at the TV opens an approval window and accepts the prompt (authgate.go).
 	h.tv.Authorized = true
 	h.tv.OfflineConnects = 1 // rebooting
-	h.now = h.now.Add(time.Hour)
-	h.agent.Tick(context.Background())
+	h.tickAfter(time.Hour, 10*time.Minute)
 	if st := h.api.lastStatus(t); st.Reachable {
 		t.Fatalf("expected unreachable during reboot: %+v", st)
 	}
-	h.now = h.now.Add(time.Hour)
-	h.agent.Tick(context.Background())
+	h.tickAfter(time.Minute, 9*time.Minute)
 	if st := h.api.lastStatus(t); !st.Compliant {
 		t.Fatalf("did not recover after reboot: %+v", st)
 	}

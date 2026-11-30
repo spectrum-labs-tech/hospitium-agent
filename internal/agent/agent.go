@@ -56,6 +56,13 @@ type Agent struct {
 	discovered   []v1.DiscoveredTV
 	discoveredAt time.Time
 	wake         wakeWatch
+	auth         authGate
+}
+
+// dial reaches a TV through the gate that keeps the agent from showing its approval prompt to
+// whoever is watching (authgate.go). Everything that connects to a TV goes through it.
+func (a *Agent) dial(addr string) tv.Device {
+	return a.auth.dial(a.Dial(addr))
 }
 
 type deviceState struct {
@@ -153,6 +160,8 @@ func (a *Agent) Tick(ctx context.Context) time.Duration {
 		byID[d.DeviceID] = d
 	}
 	a.setWakeTargets(desired.Devices)
+	a.auth.dir = a.State
+	a.auth.setWindows(desired.Devices, desired.ServerTime, online)
 
 	skip := map[int64]bool{}
 	if online {
@@ -167,7 +176,8 @@ func (a *Agent) Tick(ctx context.Context) time.Duration {
 			ds = &deviceState{}
 			a.devs[d.DeviceID] = ds
 		}
-		if skip[d.DeviceID] || now.Before(ds.next) {
+		// With someone at the TV to accept its prompt, try on every pass instead of backing off.
+		if skip[d.DeviceID] || (now.Before(ds.next) && !a.auth.waiting(d.ADBAddress)) {
 			st := ds.last
 			st.DeviceID = d.DeviceID
 			if !ds.next.IsZero() && now.Before(ds.next) {
@@ -177,7 +187,7 @@ func (a *Agent) Tick(ctx context.Context) time.Duration {
 			statuses = append(statuses, st)
 			continue
 		}
-		st := reconcileDevice(ctx, a.Dial(d.ADBAddress), d, a.Artifacts, now, ds.rebooted)
+		st := reconcileDevice(ctx, a.dial(d.ADBAddress), d, a.Artifacts, now, ds.rebooted)
 		if st.Reachable && st.Authorized {
 			ds.rebooted = false
 		}
@@ -243,7 +253,7 @@ func (a *Agent) processOperations(ctx context.Context, ops []v1.Operation, devic
 			var dev tv.Device
 			assign, assigned := devices[op.DeviceID]
 			if assigned {
-				dev = a.Dial(assign.ADBAddress)
+				dev = a.dial(assign.ADBAddress)
 			}
 			var res v1.OperationResult
 			if op.Type == v1.OpReinstallLauncher && dev != nil {

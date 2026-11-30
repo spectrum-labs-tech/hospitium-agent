@@ -86,7 +86,7 @@ func (a *Agent) checkWake(ctx context.Context) {
 	a.wake.mu.Unlock()
 
 	for _, t := range targets {
-		dev := a.Dial(t.addr)
+		dev := a.dial(t.addr)
 		awake, err := dev.Awake(ctx)
 		a.wake.mu.Lock()
 		if a.wake.awake == nil {
@@ -120,7 +120,7 @@ func (a *Agent) onWake(ctx context.Context, t wakeTarget) {
 		case <-timer.C:
 		}
 	}
-	dev := a.Dial(t.addr)
+	dev := a.dial(t.addr)
 	fg, err := dev.Foreground(ctx)
 	if err != nil {
 		a.Log.WarnContext(ctx, "wake: foreground", "tv", t.addr, "err", err)

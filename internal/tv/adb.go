@@ -108,6 +108,11 @@ func (a *ADB) Connect(ctx context.Context) error {
 	}
 }
 
+func (a *ADB) Disconnect(ctx context.Context) error {
+	_, err := a.run(ctx, 10*time.Second, "disconnect", a.Addr)
+	return err
+}
+
 func (a *ADB) Info(ctx context.Context) (Info, error) {
 	var info Info
 	props := map[string]*string{

@@ -65,7 +65,7 @@ sudo install -m 0644 examples/desired.json /var/lib/hospitium-agent/desired.json
 sudo -u hospitium HOSPITIUM_AGENT_STATE_DIR=/var/lib/hospitium-agent   hospitium-agent run --local /var/lib/hospitium-agent/desired.json
 ```
 
-To make systemd use it, add `--local /var/lib/hospitium-agent/desired.json` to `ExecStart` in the unit. Observed state is written to `status.json` in the state directory after every pass. Bump a device's `generation` when you change its spec, so `status.json` shows when the TV has caught up. One-time operations need a control plane.
+To make systemd use it, add `--local /var/lib/hospitium-agent/desired.json` to `ExecStart` in the unit. A TV that hasn't approved the hub is asked once and then left alone, so nobody watching it gets the prompt again; to have the hub ask again while you're at the TV, give that device an `"authorize_until"` time a few minutes ahead in `desired.json`. Observed state is written to `status.json` in the state directory after every pass. Bump a device's `generation` when you change its spec, so `status.json` shows when the TV has caught up. One-time operations need a control plane.
 
 ## Managed mode: claim the hub by its code
 
