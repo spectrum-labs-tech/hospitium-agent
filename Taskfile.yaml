@@ -24,6 +24,7 @@ tasks:
       - task: test
       - go mod tidy -diff
       - task: spdx
+      - task: install:test
 
   build:
     desc: Build the agent for this machine into bin/
@@ -34,6 +35,12 @@ tasks:
     env: { GOOS: linux, GOARCH: arm, GOARM: "6" }
     cmd: go build -trimpath -ldflags "{{.LDFLAGS}}" -o bin/hospitium-agent-linux-armv6 ./cmd/hospitium-agent
 
+  install:test:
+    desc: Check the installer's decisions (which build, which servers) without installing anything
+    cmd: sh deploy/install_test.sh
+  dist:
+    desc: "Build a release's files into dist/ as the release workflow does (task dist -- v0.0.0-dev)"
+    cmd: bash deploy/dist.sh {{.CLI_ARGS}}
   vet:
     cmd: go vet ./...
   lint:

@@ -72,6 +72,41 @@ jobs:
             ls -l /tmp/out/hospitium-agent; rm -f /tmp/out/hospitium-agent
           done
 
+  installer:
+    name: Installer (a real install on this runner)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: shellcheck and the installer's own checks
+        run: |
+          shellcheck -x deploy/install.sh deploy/install_test.sh deploy/dist.sh
+          sh deploy/install_test.sh
+      - name: Install from a local release, then again as an update
+        run: |
+          set -euo pipefail
+          deploy/dist.sh v0.0.0-ci linux/amd64/:amd64
+          mkdir -p /tmp/rel/v0.0.0-ci && cp dist/* /tmp/rel/v0.0.0-ci/
+          (cd /tmp/rel && python3 -m http.server 8099 --bind 127.0.0.1 >/dev/null 2>&1 &)
+          sleep 1
+          run() { sudo env HOSPITIUM_AGENT_BASE_URL=http://127.0.0.1:8099 sh /tmp/rel/v0.0.0-ci/install.sh "$@"; }
+          # A new hub with no token: installed, running, waiting to be claimed by its code.
+          run --server https://hospitium.example.com | tee /tmp/first.log
+          grep -q "Claim code: " /tmp/first.log
+          systemctl is-active hospitium-agent
+          test "$(hospitium-agent version)" = "v0.0.0-ci"
+          sudo grep -qx "HOSPITIUM_SERVER=https://hospitium.example.com" /etc/hospitium-agent/agent.env
+          code=$(sudo -u hospitium env HOSPITIUM_AGENT_STATE_DIR=/var/lib/hospitium-agent hospitium-agent claim-code | head -1)
+          # Again, as an update: still running, and the same hub (its code didn't change).
+          run
+          systemctl is-active hospitium-agent
+          test "$code" = "$(sudo -u hospitium env HOSPITIUM_AGENT_STATE_DIR=/var/lib/hospitium-agent hospitium-agent claim-code | head -1)"
+          # A tampered download installs nothing.
+          echo tampered >> /tmp/rel/v0.0.0-ci/hospitium-agent_v0.0.0-ci_linux_amd64.tar.gz
+          if run; then echo "installed a tampered archive" >&2; exit 1; fi
+
   release-check:
     name: Release arithmetic
     runs-on: ubuntu-latest

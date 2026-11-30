@@ -35,21 +35,28 @@ When the control plane is unreachable, the agent keeps reconciling from its cach
 
 The agent has no arbitrary shell feature. Its `tv.Device` interface is a closed list of actions.
 
-## Install on Raspberry Pi OS Lite
+## Install
+
+On a Raspberry Pi (any generation) or any 64-bit Linux box with systemd, as root:
 
 ```bash
-sudo apt-get install -y adb
-sudo useradd --system --home /var/lib/hospitium-agent --shell /usr/sbin/nologin hospitium
-# Pick the build for the Pi: armv6 (Pi 1, Zero), armv7 (Pi 2/3/Zero 2 W on 32-bit Pi OS), arm64 (64-bit Pi OS).
-V=v0.1.0 ARCH=armv7
-curl -fsSLO https://github.com/spectrum-labs-tech/hospitium-agent/releases/download/$V/hospitium-agent_${V}_linux_${ARCH}.tar.gz
-curl -fsSL https://github.com/spectrum-labs-tech/hospitium-agent/releases/download/$V/checksums.txt | grep "_linux_${ARCH}.tar.gz" | sha256sum -c -
-tar xzf hospitium-agent_${V}_linux_${ARCH}.tar.gz && cd hospitium-agent_${V}_linux_${ARCH}
-sudo install -m 0755 hospitium-agent /usr/local/bin/
-sudo install -m 0644 hospitium-agent.service /etc/systemd/system/
-sudo systemctl daemon-reload && sudo systemctl start hospitium-agent   # creates the state dir
-sudo systemctl stop hospitium-agent
+curl -fsSL https://github.com/spectrum-labs-tech/hospitium-agent/releases/latest/download/install.sh   | sudo sh -s -- --server https://hospitium.example.com --token hse_...
 ```
+
+The control plane shows this line, with a single-use token filled in, when you add a hub with
+"Use my own hardware". The script picks the build for the machine (`armv6`, `armv7`, `arm64`,
+`amd64`), checks its SHA-256 against the release's `checksums.txt`, installs `adb` (with apt), the
+binary and the systemd unit, enrolls the hub and starts it.
+
+- **Without `--token`** it installs only. A new hub then waits to be claimed by its code, which the
+  script prints.
+- **To update**, run it again with no arguments. The hub keeps its enrollment.
+- `--version vX.Y.Z` installs a particular release.
+
+To do it by hand instead: download `hospitium-agent_<version>_linux_<arch>.tar.gz` and
+`checksums.txt` from the release, check the archive with `sha256sum -c`, install the binary to
+`/usr/local/bin/` and `hospitium-agent.service` to `/etc/systemd/system/`, and create a system user
+named `hospitium`.
 
 ## Standalone mode
 
