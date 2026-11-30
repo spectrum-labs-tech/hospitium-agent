@@ -57,6 +57,29 @@ type Agent struct {
 	discoveredAt time.Time
 	wake         wakeWatch
 	auth         authGate
+	removed      bool
+}
+
+// ErrRemoved: the hub's owner removed it from their organization (v1.StatusHubRemoved). Run
+// returns it once the hub has stopped managing its TVs; Forget then clears what it knew.
+var ErrRemoved = errors.New("this hub was removed from its organization")
+
+// isRemoved reports whether err is the control plane's final answer to a removed hub.
+func isRemoved(err error) bool {
+	var s interface{ HTTPStatus() int }
+	return errors.As(err, &s) && s.HTTPStatus() == v1.StatusHubRemoved
+}
+
+// Forget deletes the credential and everything cached under it, so the hub starts over unclaimed.
+// The claim secret (its identity, and so its claim code) and the ADB key stay.
+func Forget(dir state.Dir) error {
+	var first error
+	for _, f := range []string{state.CredentialsFile, desiredCacheFile, opLogFile, authGateFile} {
+		if err := dir.Remove(f); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
 }
 
 // dial reaches a TV through the gate that keeps the agent from showing its approval prompt to
@@ -118,6 +141,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	go a.watchWake(ctx)
 	for {
 		wait := a.Tick(ctx)
+		if a.removed {
+			return ErrRemoved
+		}
 		select {
 		case <-ctx.Done():
 			return nil
@@ -141,6 +167,12 @@ func (a *Agent) Tick(ctx context.Context) time.Duration {
 
 	desired, err := a.API.DesiredState(ctx)
 	online := err == nil
+	if isRemoved(err) {
+		// Final: stop here, without reconciling from the cache. These TVs are no longer this hub's.
+		a.Log.WarnContext(ctx, "removed from its organization by the control plane; no longer managing TVs")
+		a.removed = true
+		return 0
+	}
 	if err != nil {
 		a.pollFailures++
 		a.Log.WarnContext(ctx, "poll failed; reconciling from cached desired state", "err", err, "failures", a.pollFailures)

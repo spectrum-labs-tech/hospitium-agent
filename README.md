@@ -75,7 +75,9 @@ To make systemd use it, add `--local /var/lib/hospitium-agent/desired.json` to `
 
 Once claimed, the hub looks for TVs on its network every 5 minutes (mDNS: Cast and Android wireless debugging adverts) and reports them, so the control plane can offer them to you to add, without typing IP addresses. Nothing is managed until you add it. The TVs must be on the same network segment as the hub for it to see them. Speakers and other Cast devices without a screen are left out.
 
-To reset a hub (to give it to someone else, or if someone else claimed it first), stop the service and delete its state directory. It makes a new secret, and so a new code.
+When the hub is removed in the control plane, it stops managing its TVs, forgets its credential and goes back to waiting to be claimed, with the same code. Nothing needs doing on the hub.
+
+To reset a hub by hand (if someone else claimed it first), stop the service and delete its state directory. It makes a new secret, and so a new code, and each TV has to approve it again.
 
 ## Managed mode: enroll with a token
 

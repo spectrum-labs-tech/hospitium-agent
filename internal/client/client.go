@@ -44,6 +44,9 @@ type HTTPError struct {
 
 func (e *HTTPError) Error() string { return fmt.Sprintf("http %d: %s", e.Status, e.Body) }
 
+// HTTPStatus is the response's status code (the agent looks for v1.StatusHubRemoved).
+func (e *HTTPError) HTTPStatus() int { return e.Status }
+
 func (c *Client) do(ctx context.Context, method, path string, in, out any) error {
 	var body io.Reader
 	if in != nil {

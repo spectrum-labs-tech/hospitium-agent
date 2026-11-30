@@ -28,6 +28,15 @@ func (d Dir) Load(name string, v any) (bool, error) {
 	return true, json.Unmarshal(b, v)
 }
 
+// Remove deletes name; a file that isn't there is not an error.
+func (d Dir) Remove(name string) error {
+	err := os.Remove(d.Path(name))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
 // Save atomically replaces name with the JSON encoding of v.
 func (d Dir) Save(name string, v any) error {
 	if err := os.MkdirAll(string(d), 0o700); err != nil {

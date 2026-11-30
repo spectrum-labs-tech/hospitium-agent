@@ -12,6 +12,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -50,7 +51,12 @@ func main() {
 	case "enroll":
 		err = enroll(ctx, os.Args[2:])
 	case "run":
-		err = run(ctx, os.Args[2:])
+		// A hub its owner removed forgets its credential and starts over, waiting to be claimed.
+		for {
+			if err = run(ctx, os.Args[2:]); !errors.Is(err, agent.ErrRemoved) {
+				break
+			}
+		}
 	case "check":
 		err = checkTV(ctx, os.Args[2:], os.Stdout)
 	case "claim-code":
@@ -154,6 +160,10 @@ func run(ctx context.Context, args []string) error {
 		c = client.New(creds.ServerURL, creds.AgentToken, version)
 		api = c
 		target = creds.ServerURL
+		// If it's removed later, wait to be claimed at the control plane it was enrolled with.
+		if *server == "" {
+			_ = os.Setenv("HOSPITIUM_SERVER", creds.ServerURL)
+		}
 	}
 	host, _ := os.Hostname()
 
@@ -188,7 +198,14 @@ func run(ctx context.Context, args []string) error {
 		a.Tick(ctx)
 		return nil
 	}
-	return a.Run(ctx)
+	err := a.Run(ctx)
+	if errors.Is(err, agent.ErrRemoved) {
+		if ferr := agent.Forget(sd); ferr != nil {
+			return fmt.Errorf("removed from its organization, but couldn't forget its credential: %w", ferr)
+		}
+		log.WarnContext(ctx, "this hub was removed from its organization: its credential is forgotten, and it can be claimed again by its code")
+	}
+	return err
 }
 
 func hardwareModel() string {
