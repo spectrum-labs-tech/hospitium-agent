@@ -77,6 +77,12 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return &HTTPError{Status: resp.StatusCode, Body: strings.TrimSpace(string(b))}
 	}
+	if raw, ok := out.(*json.RawMessage); ok {
+		// The caller reads the body itself, and an empty one (204) is fine.
+		b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		*raw = b
+		return err
+	}
 	if out != nil {
 		return json.NewDecoder(resp.Body).Decode(out)
 	}

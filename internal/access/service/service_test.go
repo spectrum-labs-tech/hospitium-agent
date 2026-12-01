@@ -7,9 +7,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -72,6 +74,8 @@ type fakeCP struct {
 	reports    []v1.AccessReport
 	// rejectReports answers reports with 500 (they are recorded all the same).
 	rejectReports bool
+	// dropped, when set, answers reports with 200 and that many rows dropped instead of 204.
+	dropped *int
 }
 
 func (c *fakeCP) handler(t *testing.T) http.Handler {
@@ -128,6 +132,10 @@ func (c *fakeCP) handler(t *testing.T) http.Handler {
 			c.reports = append(c.reports, rep)
 			if c.rejectReports {
 				write(http.StatusInternalServerError, map[string]string{"error": "try later"})
+				return
+			}
+			if c.dropped != nil {
+				write(http.StatusOK, client.AccessReportResult{Accepted: len(rep.Codes) - *c.dropped, Dropped: *c.dropped})
 				return
 			}
 			write(http.StatusNoContent, nil)
@@ -720,4 +728,52 @@ func TestRemovalCarriedPastARefusedReport(t *testing.T) {
 			t.Fatalf("report %d: stay 100 %q, want removed", i, st)
 		}
 	}
+}
+
+// Any 2xx accepts a report, with or without counts; rows the control plane dropped are logged once
+// per change, never per pass, and dropping some rows still delivers the rest (events too).
+func TestDroppedRowsAreLoggedOncePerChange(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	var buf safeBuffer
+	h.svc.Log = slog.New(slog.NewTextHandler(&buf, nil))
+	h.claimAndStart()
+	h.at(t0.Add(time.Hour))
+	h.mustStep()
+	two, zero := 2, 0
+	h.cp.set(func(c *fakeCP) { c.dropped = &two })
+	h.locks.Press(lockEntity, stayCode, h.now)
+	for range 3 {
+		h.at(h.now.Add(time.Minute))
+		h.mustStep()
+	}
+	if n := strings.Count(buf.String(), "dropped rows of the report"); n != 1 {
+		t.Fatalf("warned %d times about dropped rows, want once:\n%s", n, buf.String())
+	}
+	if got := h.svc.LastReport.Events; len(got) != 0 {
+		t.Fatalf("events still queued after a 200 that dropped rows: %+v", got)
+	}
+	h.cp.set(func(c *fakeCP) { c.dropped = &zero })
+	h.mustStep()
+	h.mustStep()
+	if n := strings.Count(buf.String(), "accepts every row of the report again"); n != 1 {
+		t.Fatalf("logged recovery %d times, want once", n)
+	}
+}
+
+type safeBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *safeBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *safeBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }

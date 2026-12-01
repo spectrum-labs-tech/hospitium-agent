@@ -73,13 +73,18 @@ type Reconciler struct {
 	AuditEvery time.Duration
 	// Sleep waits (tests replace it); nil means a real, context-aware wait.
 	Sleep func(context.Context, time.Duration) error
+	// Now stamps each read-back from a lock, which is what a code's ObservedAt reports; nil means
+	// the time the pass was given.
+	Now func() time.Time
 
 	mu    sync.Mutex
 	locks map[string]*lockMemory // by entity
 	last  map[statusKey]v1.CodeStatus
 	// unsent are removals no accepted report has carried yet (see Delivered). A report is a
-	// snapshot, and a stay leaves the schedule once its access has closed, so without this a code
-	// removed while the control plane was unreachable would never be reported removed.
+	// snapshot, and a closed stay leaves the schedule v1.ClosedStayDays after its access ends, so
+	// without this a code removed while the control plane was unreachable for longer than that
+	// would never be reported removed. While the stay is still in the schedule its intent reports
+	// the removal on every pass, and this only repeats the same row.
 	unsent map[statusKey]v1.CodeStatus
 }
 
@@ -96,7 +101,8 @@ const (
 )
 
 type slotMemory struct {
-	Read     bool // a read-back after a refresh has been seen for this slot
+	Read     bool      // a read-back after a refresh has been seen for this slot
+	ReadAt   time.Time // when the slot was last read back from the lock
 	Content  Slot
 	Ref      Ref    // whose code Content is, when known
 	Reason   string // why the last write didn't take
@@ -182,6 +188,14 @@ func (r *Reconciler) call(ctx context.Context, f func(context.Context) error) er
 	return f(ctx)
 }
 
+// readTime is when a read-back during a pass at now happened.
+func (r *Reconciler) readTime(now time.Time) time.Time {
+	if r.Now != nil {
+		return r.Now().UTC()
+	}
+	return now
+}
+
 func (r *Reconciler) log() *slog.Logger {
 	if r.Log != nil {
 		return r.Log
@@ -257,7 +271,7 @@ func (r *Reconciler) passLock(ctx context.Context, m *lockMemory, lp LockPlan, p
 			}
 		}
 		if s, ok := r.refreshRead(ctx, lp.Entity, sp.Slot); ok {
-			r.learn(sm, s, sp)
+			r.learn(sm, s, sp, r.readTime(now))
 		} else {
 			sm.Read = false
 			allRead = false
@@ -272,8 +286,12 @@ func (r *Reconciler) passLock(ctx context.Context, m *lockMemory, lp LockPlan, p
 		if sp.Want == Empty && sm.Content.InUse && !p.coveredBy(lp.LockID, sp.Slot, sm.Ref, sm.Content.Code) {
 			if _, ok := m.orphans[sp.Slot]; !ok {
 				m.orphans[sp.Slot] = orphan{Ref: sm.Ref, Code: sm.Content.Code}
-				log.WarnContext(ctx, "removing a code the schedule doesn't account for", "slot", sp.Slot,
-					"stay_id", sm.Ref.StayID, "emergency_unit_id", sm.Ref.EmergencyUnitID)
+				if sm.Ref.IsZero() {
+					log.WarnContext(ctx, "removing a code the schedule doesn't account for", "slot", sp.Slot)
+				} else {
+					// An emergency code past its period, or a stay no longer in the schedule.
+					log.InfoContext(ctx, "removing an expired code", refAttrs(sp.Slot, sm.Ref)...)
+				}
 			}
 		}
 		for sm.Attempts < cmp.Or(r.Attempts, DefaultAttempts) && !sm.holds(sp) {
@@ -281,7 +299,7 @@ func (r *Reconciler) passLock(ctx context.Context, m *lockMemory, lp LockPlan, p
 				return
 			}
 			sm.Attempts++
-			r.write(ctx, log, lp.Entity, sm, sp)
+			r.write(ctx, log, lp.Entity, sm, sp, now)
 		}
 		if sm.holds(sp) {
 			sm.Reason = ""
@@ -301,8 +319,8 @@ func (m *lockMemory) slot(n int) *slotMemory {
 	return sm
 }
 
-// learn records a read-back, keeping track of whose code it is.
-func (r *Reconciler) learn(sm *slotMemory, s Slot, sp SlotPlan) {
+// learn records a read-back made at at, keeping track of whose code it is.
+func (r *Reconciler) learn(sm *slotMemory, s Slot, sp SlotPlan, at time.Time) {
 	switch {
 	case !s.InUse:
 		sm.Ref = Ref{}
@@ -313,7 +331,7 @@ func (r *Reconciler) learn(sm *slotMemory, s Slot, sp SlotPlan) {
 	default:
 		sm.Ref = Ref{}
 	}
-	sm.Read, sm.Content = true, s
+	sm.Read, sm.Content, sm.ReadAt = true, s, at
 }
 
 // refreshRead asks the lock for slot and reads the answer.
@@ -332,7 +350,7 @@ func (r *Reconciler) refreshRead(ctx context.Context, entity string, slot int) (
 
 // write sends one store or clear and verifies it: wait, refresh from the lock, read, compare, a
 // few times. An unchanged slot or no answer is a failure.
-func (r *Reconciler) write(ctx context.Context, log *slog.Logger, entity string, sm *slotMemory, sp SlotPlan) {
+func (r *Reconciler) write(ctx context.Context, log *slog.Logger, entity string, sm *slotMemory, sp SlotPlan, now time.Time) {
 	// A clear names whose code it removes, as far as is known (an empty plan names nobody).
 	ref := sp.Ref
 	if sp.Want == Empty && sm.Content.InUse {
@@ -371,7 +389,7 @@ func (r *Reconciler) write(ctx context.Context, log *slog.Logger, entity string,
 			continue
 		}
 		answered = true
-		r.learn(sm, s, sp)
+		r.learn(sm, s, sp, r.readTime(now))
 		if s.matches(sp) {
 			sm.Reason = ""
 			if sp.Want == Code {
@@ -438,11 +456,19 @@ func (r *Reconciler) report(p Plan, now time.Time) Result {
 		}
 		return m.slots[slot]
 	}
+	// A code's ObservedAt is when its slot was last read back from the lock, kept across passes
+	// that don't read it again; the report's time only when it has never been read.
+	observed := func(sm *slotMemory) time.Time {
+		if sm != nil && !sm.ReadAt.IsZero() {
+			return sm.ReadAt
+		}
+		return now
+	}
 	for _, in := range p.Intents {
-		cs := v1.CodeStatus{StayID: in.Ref.StayID, EmergencyUnitID: in.Ref.EmergencyUnitID,
-			EmergencyPeriod: in.Ref.EmergencyPeriod, LockID: in.LockID, Slot: in.Slot, ObservedAt: now}
-		key := statusKey{in.LockID, in.Slot, in.Ref}
 		sm := slotOf(in.LockID, in.Slot)
+		cs := v1.CodeStatus{StayID: in.Ref.StayID, EmergencyUnitID: in.Ref.EmergencyUnitID,
+			EmergencyPeriod: in.Ref.EmergencyPeriod, LockID: in.LockID, Slot: in.Slot, ObservedAt: observed(sm)}
+		key := statusKey{in.LockID, in.Slot, in.Ref}
 		switch in.Phase {
 		case Invalid:
 			cs.State, cs.Reason = v1.CodeFailed, in.Reason
@@ -451,7 +477,7 @@ func (r *Reconciler) report(p Plan, now time.Time) Result {
 		case Unknown:
 			cs.State = v1.CodeWaiting
 			if prev, ok := r.last[key]; ok {
-				cs.State = prev.State
+				cs.State, cs.ObservedAt = prev.State, prev.ObservedAt
 			}
 			cs.Reason = v1.ReasonClockUntrusted
 		case Open:
@@ -483,12 +509,9 @@ func (r *Reconciler) report(p Plan, now time.Time) Result {
 	for _, lp := range p.Locks {
 		m := r.locks[lp.Entity]
 		for slot, o := range m.orphans {
-			cs := v1.CodeStatus{StayID: o.Ref.StayID, EmergencyUnitID: o.Ref.EmergencyUnitID,
-				EmergencyPeriod: o.Ref.EmergencyPeriod, LockID: lp.LockID, Slot: slot, ObservedAt: now}
-			if o.Ref.IsZero() {
-				cs.Reason = v1.ReasonUnaccountedCode
-			}
 			sm := m.slots[slot]
+			cs := v1.CodeStatus{StayID: o.Ref.StayID, EmergencyUnitID: o.Ref.EmergencyUnitID,
+				EmergencyPeriod: o.Ref.EmergencyPeriod, LockID: lp.LockID, Slot: slot, ObservedAt: observed(sm)}
 			switch {
 			case !p.Trusted:
 				cs.State, cs.Reason = v1.CodeRemoveFailed, v1.ReasonClockUntrusted
@@ -500,6 +523,11 @@ func (r *Reconciler) report(p Plan, now time.Time) Result {
 				if sm != nil && sm.Reason != "" {
 					cs.Reason = sm.Reason
 				}
+			}
+			if o.Ref.IsZero() {
+				// Nobody's code is always reported as such: no stay, no emergency code, and this
+				// reason, whatever kept it on the lock (v1.AccessSchedule).
+				cs.Reason = v1.ReasonUnaccountedCode
 			}
 			res.Codes = append(res.Codes, cs)
 		}

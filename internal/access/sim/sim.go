@@ -39,6 +39,8 @@ type Lock struct {
 	IgnoreAllWrites bool
 	// IgnoreSets drops every store (clears still work).
 	IgnoreSets bool
+	// IgnoreClears drops every clear (stores still work).
+	IgnoreClears bool
 	// StaleRefresh makes a refresh change nothing: reads keep showing the cache.
 	StaleRefresh bool
 	// AllowDuplicates turns off refusing a code another slot already holds (on by default, like
@@ -231,7 +233,7 @@ func (s *Locks) SetCode(ctx context.Context, entity string, slot int, code strin
 func (s *Locks) ClearCode(ctx context.Context, entity string, slot int) error {
 	return s.do(ctx, entity, fmt.Sprintf("clear %d", slot), func(l *Lock) error {
 		l.Cache[slot] = locks.Slot{}
-		if l.IgnoreAllWrites {
+		if l.IgnoreAllWrites || l.IgnoreClears {
 			return nil
 		}
 		if l.IgnoreWrites > 0 {

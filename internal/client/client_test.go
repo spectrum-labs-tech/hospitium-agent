@@ -88,3 +88,37 @@ func TestClaim(t *testing.T) {
 		t.Fatal("a 400 should be an error")
 	}
 }
+
+// Any 2xx accepts a report: with counts, empty, or with a body that isn't counts.
+func TestAccessReportAcceptsAny2xx(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		status  int
+		body    string
+		want    AccessReportResult
+		wantErr bool
+	}{
+		{"counts", http.StatusOK, `{"accepted":5,"dropped":2}`, AccessReportResult{Accepted: 5, Dropped: 2}, false},
+		{"no content", http.StatusNoContent, ``, AccessReportResult{}, false},
+		{"an unexpected body", http.StatusOK, `ok`, AccessReportResult{}, false},
+		{"refused", http.StatusBadRequest, `{"error":"bad"}`, AccessReportResult{}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != v1.PathAccessReport || r.Method != http.MethodPost {
+					http.Error(w, "unexpected", http.StatusNotFound)
+					return
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			got, err := New(srv.URL, "hsx_x", "test").AccessReport(context.Background(), v1.AccessReport{})
+			if (err != nil) != tc.wantErr || got != tc.want {
+				t.Fatalf("got %+v, %v", got, err)
+			}
+		})
+	}
+}

@@ -23,6 +23,7 @@ import (
 	"github.com/spectrum-labs-tech/hospitium-agent/internal/access/clock"
 	"github.com/spectrum-labs-tech/hospitium-agent/internal/access/locks"
 	"github.com/spectrum-labs-tech/hospitium-agent/internal/access/schedule"
+	"github.com/spectrum-labs-tech/hospitium-agent/internal/client"
 	"github.com/spectrum-labs-tech/hospitium-agent/internal/state"
 )
 
@@ -47,7 +48,9 @@ type Credentials struct {
 type API interface {
 	AccessClaim(ctx context.Context, req v1.ClaimRequest) (v1.AccessEnrollResponse, *v1.ClaimPending, error)
 	AccessSchedule(ctx context.Context, have int64) (v1.AccessScheduleResponse, error)
-	AccessReport(ctx context.Context, r v1.AccessReport) error
+	// AccessReport sends a report. A nil error is any 2xx: the report was accepted, even if some
+	// of its rows were dropped.
+	AccessReport(ctx context.Context, r v1.AccessReport) (client.AccessReportResult, error)
 }
 
 // ErrRemoved: the control plane said this hub was removed from its organization.
@@ -82,6 +85,8 @@ type Service struct {
 	creds    *Credentials
 	api      API
 	interval time.Duration
+	// dropped is how many rows the last accepted report had dropped, so a change is logged once.
+	dropped int
 	// LastReport is the last report built (sent or not), for tests and logs.
 	LastReport v1.AccessReport
 }
@@ -295,12 +300,24 @@ func (s *Service) Step(ctx context.Context) error {
 		rep.ScheduleVersion = cur.Version
 	}
 	s.LastReport = rep
-	if err := s.api.AccessReport(ctx, rep); err != nil {
+	res, err := s.api.AccessReport(ctx, rep)
+	if err != nil {
 		if isRemoved(err) {
 			return ErrRemoved
 		}
 		log.WarnContext(ctx, "report not delivered", "err", err)
 		return nil
+	}
+	if res.Dropped != s.dropped {
+		// The control plane no longer knows some of what this hub reports on (a lock deleted, a
+		// stay moved to another unit): those rows are dropped, and the rest of the report stands.
+		if res.Dropped > 0 {
+			log.WarnContext(ctx, "the control plane dropped rows of the report that aren't this hub's", "dropped", res.Dropped,
+				"accepted", res.Accepted)
+		} else {
+			log.InfoContext(ctx, "the control plane accepts every row of the report again")
+		}
+		s.dropped = res.Dropped
 	}
 	s.Locks.Delivered(rep.Codes)
 	s.eventsAccepted(ctx, events)

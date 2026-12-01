@@ -116,7 +116,7 @@ hospitium-agent claim-code [--state-dir DIR]
 hospitium-agent run [--server URL] [--local FILE] [--adb PATH] [--interval 45s] [--once] [--simulate] [--debug]
 hospitium-agent check --tv HOST:PORT [--launcher-apk FILE] [--strategy auto] [--reboots N] [--clear PKG,PKG] [--out FILE] [--yes]
 hospitium-agent access --server URL --ha-url WS_URL --ha-token-file FILE [--state-dir DIR] [--claim-secret-file FILE] [--debug]
-hospitium-agent access --simulate [--simulate-fault ignore-set,stale-read,unreachable] [--simulate-interval 1s] [--server URL] [--state-dir DIR] [--claim-secret-file FILE]
+hospitium-agent access --simulate [--simulate-fault ignore-set,ignore-clear,stale-read,unreachable] [--simulate-interval 1s] [--server URL] [--state-dir DIR] [--claim-secret-file FILE]
 hospitium-agent version
 ```
 
@@ -176,10 +176,15 @@ hospitium-agent access --server https://hospitium.example.com \
   command at a time per lock. It owns only the emergency and stay slots the schedule names,
   removes anything in them it can't account for, and never reads, changes or reports any other
   slot. A lock serving several units takes its emergency codes from the first unit in its list.
-- **Removals are always reported:** the control plane leaves a stay out of the schedule once its
-  access has closed, so a code removed while it was unreachable, or in a report it refused, is
-  carried into every report (with the time it was read back gone) until one carrying it is
-  accepted.
+- **Removals are always reported:** a closed stay stays in the schedule for three days
+  (`v1.ClosedStayDays`) after its access ends; its slot is kept empty and every report says, with
+  its stay, whether its code was read back gone (`removed`) or not yet (`remove_failed`). A code
+  removed while the control plane was unreachable for longer, or in a report it refused, is carried
+  into every report until one carrying it is accepted. A code in an owned slot that no stay or
+  emergency code accounts for is removed and reported with neither and `unaccounted_code`.
+- **Reports:** any 2xx accepts a report. The control plane drops rows about locks, stays or units
+  it no longer gives this hub and says how many; that count is logged when it changes. Each code's
+  `observed_at` is when its slot was last read back from the lock, not the time of the report.
 - **Empty codes:** a stay with no code and no slots (its unit has no lock, or its code isn't made
   yet) drives climate only. A slot named with an empty code is never written and never cleared on
   that stay's account: it is reported failed (`no_code`), and while the stay's access is open the
@@ -216,7 +221,7 @@ codes, which recent versions limit to administrators.
 
 ```bash
 hospitium-agent access --simulate --server https://hospitium.example.com --state-dir ./access-state \
-  --claim-secret-file /var/lib/hospitium-agent/claim-secret.json [--simulate-fault ignore-set,stale-read,unreachable]   [--simulate-interval 1s]
+  --claim-secret-file /var/lib/hospitium-agent/claim-secret.json [--simulate-fault ignore-set,ignore-clear,stale-read,unreachable]   [--simulate-interval 1s]
 ```
 
 `--simulate` runs the whole service (claim, schedule, reconcile, report) against in-memory
@@ -232,7 +237,8 @@ for simulated runs. `--simulate-interval` makes the service pass at a fixed inte
 control plane suggests, so a demo needn't wait a minute between passes.
 
 `--simulate-fault` (tests and demos) puts faults on every simulated lock: `ignore-set` (stores are
-sent and dropped, so they fail verification), `stale-read` (a refresh never reaches the lock, so
+sent and dropped, so they fail verification), `ignore-clear` (clears are sent and dropped, so a
+departed guest's code is reported `remove_failed`), `stale-read` (a refresh never reaches the lock, so
 reads show the driver's cache) and `unreachable` (the lock never answers). Simulated behavior is
 modeled on documented behavior and **is not evidence of real-device behavior**.
 

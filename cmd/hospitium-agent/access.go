@@ -35,9 +35,10 @@ type accessConfig struct {
 
 // Faults --simulate-fault can put on every simulated lock.
 var simulateFaults = map[string]func(*sim.Lock){
-	"ignore-set":  func(l *sim.Lock) { l.IgnoreSets = true },   // stores are sent, never kept
-	"stale-read":  func(l *sim.Lock) { l.StaleRefresh = true }, // a refresh never reaches the lock
-	"unreachable": func(l *sim.Lock) { l.Unreachable = true },  // the lock never answers
+	"ignore-set":   func(l *sim.Lock) { l.IgnoreSets = true },   // stores are sent, never kept
+	"ignore-clear": func(l *sim.Lock) { l.IgnoreClears = true }, // clears are sent, never done
+	"stale-read":   func(l *sim.Lock) { l.StaleRefresh = true }, // a refresh never reaches the lock
+	"unreachable":  func(l *sim.Lock) { l.Unreachable = true },  // the lock never answers
 }
 
 func faultNames() string {
@@ -146,7 +147,7 @@ func access(ctx context.Context, args []string) error {
 		Dir: sd, Server: c.server, ClaimSecret: secret, Version: version, Hostname: host, Log: log,
 		NewAPI: func(base, tok string) service.API { return client.New(base, tok, version) },
 		Locks: &locks.Reconciler{Log: log, Settle: locks.DefaultSettle, VerifyReads: locks.DefaultVerifyReads,
-			Attempts: locks.DefaultAttempts, CommandTimeout: locks.DefaultCommandTimeout, AuditEvery: locks.DefaultAuditEvery},
+			Attempts: locks.DefaultAttempts, CommandTimeout: locks.DefaultCommandTimeout, AuditEvery: locks.DefaultAuditEvery, Now: time.Now},
 		Climate: &climate.Reconciler{Log: log},
 		Clock:   clock.System{},
 	}

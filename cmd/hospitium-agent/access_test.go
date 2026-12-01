@@ -43,7 +43,7 @@ func TestParseAccessFlags(t *testing.T) {
 		{"plain-HTTP control plane", with("--server", "http://hospitium.example"), "non-HTTPS"},
 		{"the TV agent's state directory", with("--state-dir", defaultStateDir()), "TV agent"},
 		{"simulated: no Home Assistant needed", []string{"--server", "https://hospitium.example", "--simulate"}, ""},
-		{"simulated with faults", []string{"--simulate", "--simulate-fault", "ignore-set, stale-read,unreachable"}, ""},
+		{"simulated with faults", []string{"--simulate", "--simulate-fault", "ignore-set, ignore-clear, stale-read,unreachable"}, ""},
 		{"simulated, but given Home Assistant too", append(with(), "--simulate"), "drop --ha-url"},
 		{"an unknown fault", []string{"--simulate", "--simulate-fault", "ignore-set,on-fire"}, "on-fire"},
 		{"a fault without --simulate", append(with(), "--simulate-fault", "unreachable"), "needs --simulate"},
