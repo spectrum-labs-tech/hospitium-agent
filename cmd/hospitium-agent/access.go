@@ -11,6 +11,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spectrum-labs-tech/hospitium-agent/internal/access/climate"
@@ -29,6 +30,7 @@ type accessConfig struct {
 	server, stateDir, haURL, haTokenFile, claimSecretFile string
 	debug, simulate                                       bool
 	faults                                                []string
+	simInterval                                           time.Duration
 }
 
 // Faults --simulate-fault can put on every simulated lock.
@@ -58,6 +60,8 @@ func parseAccessFlags(args []string) (accessConfig, error) {
 	fs.BoolVar(&c.simulate, "simulate", false,
 		"drive in-memory simulated locks and climate devices instead of Home Assistant (demos and tests)")
 	faults := fs.String("simulate-fault", "", "with --simulate, comma-separated faults for every simulated lock: "+faultNames())
+	fs.DurationVar(&c.simInterval, "simulate-interval", 0,
+		"with --simulate, pass this often whatever the control plane suggests (demos)")
 	if err := fs.Parse(args); err != nil {
 		return c, err
 	}
@@ -73,6 +77,10 @@ func parseAccessFlags(args []string) (accessConfig, error) {
 	switch {
 	case len(c.faults) > 0 && !c.simulate:
 		return c, fmt.Errorf("--simulate-fault needs --simulate")
+	case c.simInterval != 0 && !c.simulate:
+		return c, fmt.Errorf("--simulate-interval needs --simulate")
+	case c.simInterval < 0 || (c.simInterval > 0 && c.simInterval < 100*time.Millisecond):
+		return c, fmt.Errorf("--simulate-interval is at least 100ms")
 	case c.simulate && (c.haURL != "" || c.haTokenFile != ""):
 		return c, fmt.Errorf("--simulate drives no Home Assistant: drop --ha-url and --ha-token-file")
 	case c.simulate:
@@ -143,9 +151,12 @@ func access(ctx context.Context, args []string) error {
 		Clock:   clock.System{},
 	}
 	if c.simulate {
-		simulated(svc, c.faults)
+		if err := simulated(ctx, svc, c.faults); err != nil {
+			return err
+		}
+		svc.FixedInterval = c.simInterval
 		log.WarnContext(ctx, "SIMULATED: no Home Assistant, no real lock or climate device; the clock is taken as synchronized",
-			"faults", strings.Join(c.faults, ","))
+			"faults", strings.Join(c.faults, ","), "devices_file", sd.Path(simulatedDevicesFile))
 	} else {
 		token, err := readToken(c.haTokenFile)
 		if err != nil {
@@ -160,19 +171,72 @@ func access(ctx context.Context, args []string) error {
 	return svc.Run(ctx)
 }
 
+// simulatedDevicesFile keeps what the simulated locks and climate devices hold, in the access
+// state directory, so they keep it across a restart as real ones do, and so a demo can look at
+// them from outside the process. Simulated codes only: never a real door's.
+const simulatedDevicesFile = "simulated-devices.json"
+
+type simSlot struct {
+	InUse bool   `json:"in_use"`
+	Code  string `json:"code,omitempty"`
+}
+
+// simulatedDevices is simulatedDevicesFile's content.
+type simulatedDevices struct {
+	// Locks is entity -> slot -> what the lock itself holds.
+	Locks   map[string]map[int]simSlot `json:"locks"`
+	Climate map[string]sim.DeviceState `json:"climate"`
+}
+
 // simulated points svc at in-memory simulated locks and climate devices, made for whatever
-// entities the schedule names as it first touches them, with faults on every lock. Simulated
-// devices answer at once, so the reconciler waits only briefly after a write; and since a demo
-// runs wherever it runs, the clock is taken as synchronized rather than judged.
-func simulated(svc *service.Service, faults []string) {
+// entities the schedule names as it first touches them, with faults on every lock. What they hold
+// is loaded from, and kept in, simulatedDevicesFile. Simulated devices answer at once, so the
+// reconciler waits only briefly after a write; and since a demo runs wherever it runs, the clock
+// is taken as synchronized rather than judged.
+func simulated(ctx context.Context, svc *service.Service, faults []string) error {
 	sl := sim.NewLocks()
 	sl.Template = func(l *sim.Lock) {
 		for _, f := range faults {
 			simulateFaults[f](l)
 		}
 	}
+	sc := sim.NewClimate()
+	var held simulatedDevices
+	if _, err := svc.Dir.Load(simulatedDevicesFile, &held); err != nil {
+		return fmt.Errorf("read %s: %w", simulatedDevicesFile, err)
+	}
+	for e, slots := range held.Locks {
+		m := make(map[int]locks.Slot, len(slots))
+		for n, s := range slots {
+			m[n] = locks.Slot{InUse: s.InUse, Code: s.Code}
+		}
+		sl.Hold(e, m)
+	}
+	for e, d := range held.Climate {
+		sc.Hold(e, d)
+	}
+	var mu sync.Mutex
+	save := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		out := simulatedDevices{Locks: map[string]map[int]simSlot{}, Climate: sc.Held()}
+		for e, slots := range sl.Held() {
+			m := make(map[int]simSlot, len(slots))
+			for n, s := range slots {
+				if s.InUse {
+					m[n] = simSlot{InUse: true, Code: s.Code}
+				}
+			}
+			out.Locks[e] = m
+		}
+		if err := svc.Dir.Save(simulatedDevicesFile, out); err != nil {
+			svc.Log.WarnContext(ctx, "couldn't record the simulated devices", "err", err)
+		}
+	}
+	sl.OnChange, sc.OnChange = save, save
 	svc.Locks.Driver, svc.Locks.Settle = sl, 100*time.Millisecond
 	svc.Locks.CommandTimeout = 5 * time.Second
-	svc.Climate.Driver = sim.NewClimate()
+	svc.Climate.Driver = sc
 	svc.Clock = clock.Fixed{Sync: clock.SyncYes}
+	return nil
 }

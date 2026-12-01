@@ -5,6 +5,7 @@ package locks_test
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -451,4 +452,92 @@ func TestSimulatedFaultsAreCaught(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A removal is reported until Delivered says a report with it was accepted, even after the stay
+// leaves the schedule, with the time it was first read back gone; only while its lock is planned.
+func TestRemovalCarriedUntilDelivered(t *testing.T) {
+	t.Parallel()
+	closes := t0.Add(48 * time.Hour)
+	cases := []struct {
+		name      string
+		deliver   bool // the report at closing was accepted
+		dropLock  bool // the next schedule no longer has the lock
+		wantAfter string
+	}{
+		{"accepted at once: not reported again", true, false, ""},
+		{"not accepted: carried, observed at closing", false, false, v1.CodeRemoved},
+		{"lock gone from the schedule: dropped", false, true, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			lk := sim.NewLocks()
+			r := newRec(lk)
+			pass(r, schedule(), t0.Add(time.Hour), true)
+			res := pass(r, schedule(), closes, true)
+			if cs := codeOf(res, 100); cs.State != v1.CodeRemoved {
+				t.Fatalf("at closing: %s", cs.State)
+			}
+			if c.deliver {
+				r.Delivered(res.Codes)
+			}
+			next := schedule()
+			next.Stays = nil
+			if c.dropLock {
+				next.Locks = []v1.AccessLock{{LockID: 11, Entity: "lock.back", UnitIDs: []int64{1}, CodeLength: 6,
+					StaySlotFirst: 11, StaySlotLast: 14}}
+			}
+			later := closes.Add(time.Hour)
+			cs := codeOf(pass(r, next, later, true), 100)
+			if cs.State != c.wantAfter {
+				t.Fatalf("after the stay left the schedule: %q, want %q", cs.State, c.wantAfter)
+			}
+			if c.wantAfter != "" && (!cs.ObservedAt.Equal(closes) || cs.Slot != 11 || cs.LockID != 10) {
+				t.Fatalf("carried removal %+v, want slot 11 on lock 10 observed at %s", cs, closes)
+			}
+		})
+	}
+}
+
+// Removing a code names whose it was in the log (never the code itself).
+func TestRemovalLogNamesTheStay(t *testing.T) {
+	t.Parallel()
+	var buf safeBuffer
+	lk := sim.NewLocks()
+	r := newRec(lk)
+	r.Log = slog.New(slog.NewTextHandler(&buf, nil))
+	pass(r, schedule(), t0.Add(time.Hour), true)
+	next := schedule()
+	next.Stays = nil // left the schedule: the code is removed as one it no longer accounts for
+	pass(r, next, t0.Add(49*time.Hour), true)
+	var line string
+	for _, l := range strings.Split(buf.String(), "\n") {
+		if strings.Contains(l, `msg="lock code removed"`) {
+			line = l
+		}
+	}
+	if !strings.Contains(line, "slot=11") || !strings.Contains(line, "stay_id=100") {
+		t.Fatalf("removal log line %q, want slot 11 and stay 100", line)
+	}
+	if strings.Contains(buf.String(), "482913") {
+		t.Fatal("a code reached the log")
+	}
+}
+
+type safeBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *safeBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *safeBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }

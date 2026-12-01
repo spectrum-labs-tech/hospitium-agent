@@ -655,3 +655,69 @@ func TestStayWithoutACodeDrivesClimateOnly(t *testing.T) {
 		t.Fatalf("climate status %+v", cs)
 	}
 }
+
+// The control plane leaves a stay out of the schedule once its access has closed. A departure
+// enforced while it was unreachable is still reported, removed and when, by the first report it
+// accepts, though the schedule it then hands out no longer names the stay; after that, no more.
+func TestOfflineDepartureReachesTheControlPlane(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.at(accessFrom.Add(time.Minute))
+	h.claimAndStart()
+	h.down(true)
+	h.at(accessUntil)
+	h.mustStep()
+	if h.slot(11).InUse {
+		t.Fatal("offline departure: code still on the lock")
+	}
+	h.at(accessUntil.Add(time.Minute))
+	h.mustStep()
+
+	after := testSchedule(2)
+	after.Stays = nil
+	h.cp.set(func(c *fakeCP) { c.schedule = after })
+	h.down(false)
+	h.at(accessUntil.Add(10 * time.Minute))
+	n := len(h.reports())
+	h.mustStep()
+	reps := h.reports()
+	if len(reps) != n+1 {
+		t.Fatal("no report once back online")
+	}
+	var got *v1.CodeStatus
+	for _, c := range reps[n].Codes {
+		if c.StayID == 100 {
+			got = &c
+		}
+	}
+	if got == nil || got.State != v1.CodeRemoved || got.Slot != 11 || got.LockID != 10 || !got.ObservedAt.Equal(accessUntil) {
+		t.Fatalf("back online: stay 100 %+v, want removed from slot 11, observed at %s", got, accessUntil)
+	}
+	h.at(accessUntil.Add(11 * time.Minute))
+	h.mustStep()
+	if st, _ := codeState(h.reports()[len(h.reports())-1], 100); st != "" {
+		t.Fatalf("an accepted removal reported again: %s", st)
+	}
+}
+
+// A report the control plane refuses doesn't count: the removal goes in the next one too.
+func TestRemovalCarriedPastARefusedReport(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.at(accessFrom.Add(time.Minute))
+	h.claimAndStart()
+	after := testSchedule(2)
+	after.Stays = nil
+	h.cp.set(func(c *fakeCP) { c.schedule, c.rejectReports = after, true })
+	h.at(accessUntil)
+	h.mustStep() // removed, as an orphan of a stay that left the schedule; the report is refused
+	h.cp.set(func(c *fakeCP) { c.rejectReports = false })
+	h.at(accessUntil.Add(time.Minute))
+	h.mustStep()
+	reps := h.reports()
+	for i, r := range reps[len(reps)-2:] {
+		if st, _ := codeState(r, 100); st != v1.CodeRemoved {
+			t.Fatalf("report %d: stay 100 %q, want removed", i, st)
+		}
+	}
+}

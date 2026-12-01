@@ -73,8 +73,11 @@ type Service struct {
 	Log      *slog.Logger
 	// Interval between passes until the control plane suggests one.
 	Interval time.Duration
-	Now      func() time.Time
-	Sleep    func(context.Context, time.Duration) error
+	// FixedInterval, when set, is the interval between passes whatever the control plane
+	// suggests (access --simulate-interval, for demos).
+	FixedInterval time.Duration
+	Now           func() time.Time
+	Sleep         func(context.Context, time.Duration) error
 
 	creds    *Credentials
 	api      API
@@ -137,7 +140,7 @@ func (s *Service) Run(ctx context.Context) error {
 		if err != nil {
 			s.log().ErrorContext(ctx, "access pass failed", "err", err)
 		}
-		if err := s.sleep(ctx, cmp.Or(s.interval, s.Interval, time.Minute)); err != nil {
+		if err := s.sleep(ctx, cmp.Or(s.FixedInterval, s.interval, s.Interval, time.Minute)); err != nil {
 			return err
 		}
 	}
@@ -299,6 +302,7 @@ func (s *Service) Step(ctx context.Context) error {
 		log.WarnContext(ctx, "report not delivered", "err", err)
 		return nil
 	}
+	s.Locks.Delivered(rep.Codes)
 	s.eventsAccepted(ctx, events)
 	return nil
 }
@@ -370,6 +374,7 @@ func (s *Service) HandleRemoved(ctx context.Context) {
 		}
 	}
 	s.Climate.SetApplied(nil)
+	s.Locks.Forget() // nothing carried over to whoever claims the hub next
 	s.creds, s.api, s.interval = nil, nil, 0
 }
 

@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -56,6 +57,9 @@ type Lock struct {
 type Locks struct {
 	// Template, when set, shapes every lock as it is created (faults for a whole run).
 	Template func(*Lock)
+	// OnChange, when set, is called after a command may have changed what a lock holds, outside
+	// the simulator's lock (access --simulate keeps a file of it with Held).
+	OnChange func()
 
 	mu      sync.Mutex
 	locks   map[string]*Lock
@@ -129,6 +133,27 @@ func (s *Locks) Get(entity string) Lock {
 	return l
 }
 
+// Held returns what every lock holds (entity -> slot -> content), never the cache.
+func (s *Locks) Held() map[string]map[int]locks.Slot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]map[int]locks.Slot, len(s.locks))
+	for e, l := range s.locks {
+		out[e] = clone(l.Slots)
+	}
+	return out
+}
+
+// Hold puts slots on a lock as if they had been there all along, as a real lock keeps its codes
+// while the hub restarts: the lock and its cache both hold them. The lock is shaped by Template
+// as it is created.
+func (s *Locks) Hold(entity string, slots map[int]locks.Slot) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l := s.get(entity)
+	l.Slots, l.Cache = clone(slots), clone(slots)
+}
+
 // PutForeign puts code in slot on the lock itself, as someone at the keypad would; the cache
 // doesn't see it until a refresh.
 func (s *Locks) PutForeign(entity string, slot int, code string) {
@@ -164,8 +189,12 @@ func (s *Locks) do(ctx context.Context, entity, what string, f func(*Lock) error
 		return ErrUnreachable
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return f(s.get(entity))
+	err := f(s.get(entity))
+	s.mu.Unlock()
+	if s.OnChange != nil && (strings.HasPrefix(what, "set ") || strings.HasPrefix(what, "clear ")) {
+		s.OnChange()
+	}
+	return err
 }
 
 func (s *Locks) Status(ctx context.Context, entity, _ string) (locks.Info, error) {
@@ -248,8 +277,35 @@ type Device struct {
 
 // Climate is a set of simulated climate devices; it implements climate.Driver.
 type Climate struct {
+	// OnChange, when set, is called after a write that changed a device, outside the simulator's
+	// lock.
+	OnChange func()
+
 	mu      sync.Mutex
 	devices map[string]*Device
+}
+
+// DeviceState is what a simulated climate device keeps across a restart of the hub.
+type DeviceState struct {
+	Mode    string          `json:"mode"`
+	TargetC *float64        `json:"target_c,omitempty"`
+	Limits  *climate.Limits `json:"limits,omitempty"`
+}
+
+// Held returns every device's state.
+func (c *Climate) Held() map[string]DeviceState {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make(map[string]DeviceState, len(c.devices))
+	for e, d := range c.devices {
+		out[e] = DeviceState{Mode: d.Mode, TargetC: d.TargetC, Limits: d.Limits}
+	}
+	return out
+}
+
+// Hold sets a device's state as if it had been so all along.
+func (c *Climate) Hold(entity string, st DeviceState) {
+	c.Update(entity, func(d *Device) { d.Mode, d.TargetC, d.Limits = st.Mode, st.TargetC, st.Limits })
 }
 
 func NewClimate() *Climate { return &Climate{devices: map[string]*Device{}} }
@@ -296,17 +352,22 @@ func (c *Climate) Read(_ context.Context, entity string) (climate.State, error) 
 
 func (c *Climate) write(entity, what string, f func(*Device)) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	d := c.get(entity)
 	d.Log = append(d.Log, what)
 	if d.Unreachable {
+		c.mu.Unlock()
 		return ErrUnreachable
 	}
 	if d.IgnoreWrites > 0 {
 		d.IgnoreWrites--
+		c.mu.Unlock()
 		return nil
 	}
 	f(d)
+	c.mu.Unlock()
+	if c.OnChange != nil {
+		c.OnChange()
+	}
 	return nil
 }
 

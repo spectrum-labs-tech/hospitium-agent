@@ -77,7 +77,14 @@ type Reconciler struct {
 	mu    sync.Mutex
 	locks map[string]*lockMemory // by entity
 	last  map[statusKey]v1.CodeStatus
+	// unsent are removals no accepted report has carried yet (see Delivered). A report is a
+	// snapshot, and a stay leaves the schedule once its access has closed, so without this a code
+	// removed while the control plane was unreachable would never be reported removed.
+	unsent map[statusKey]v1.CodeStatus
 }
+
+// maxUnsentAge bounds how long a removal waits for an accepted report before it is dropped.
+const maxUnsentAge = 7 * 24 * time.Hour
 
 // Defaults for a real lock. A BE469ZP can take ten seconds or more to answer (see the README).
 const (
@@ -143,7 +150,7 @@ func (r *Reconciler) Forget(entities ...string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if len(entities) == 0 {
-		r.locks, r.last = nil, nil
+		r.locks, r.last, r.unsent = nil, nil, nil
 		return
 	}
 	for _, e := range entities {
@@ -326,7 +333,12 @@ func (r *Reconciler) refreshRead(ctx context.Context, entity string, slot int) (
 // write sends one store or clear and verifies it: wait, refresh from the lock, read, compare, a
 // few times. An unchanged slot or no answer is a failure.
 func (r *Reconciler) write(ctx context.Context, log *slog.Logger, entity string, sm *slotMemory, sp SlotPlan) {
-	log = log.With(refAttrs(sp.Slot, sp.Ref)...)
+	// A clear names whose code it removes, as far as is known (an empty plan names nobody).
+	ref := sp.Ref
+	if sp.Want == Empty && sm.Content.InUse {
+		ref = sm.Ref
+	}
+	log = log.With(refAttrs(sp.Slot, ref)...)
 	if sp.Want == Code && sp.Code == "" {
 		// The planner never asks for this; an empty code must reach no lock, where it could
 		// read as a clear.
@@ -409,6 +421,9 @@ func (r *Reconciler) report(p Plan, now time.Time) Result {
 	if r.last == nil {
 		r.last = map[statusKey]v1.CodeStatus{}
 	}
+	if r.unsent == nil {
+		r.unsent = map[statusKey]v1.CodeStatus{}
+	}
 	entityOf := map[int64]string{}
 	for _, lp := range p.Locks {
 		entityOf[lp.LockID] = lp.Entity
@@ -489,6 +504,7 @@ func (r *Reconciler) report(p Plan, now time.Time) Result {
 			res.Codes = append(res.Codes, cs)
 		}
 	}
+	r.carryUnsent(&res, entityOf, now)
 	slices.SortFunc(res.Locks, func(a, b v1.LockStatus) int { return cmp.Compare(a.LockID, b.LockID) })
 	slices.SortFunc(res.Codes, func(a, b v1.CodeStatus) int {
 		return cmp.Or(cmp.Compare(a.LockID, b.LockID), cmp.Compare(a.Slot, b.Slot),
@@ -496,6 +512,45 @@ func (r *Reconciler) report(p Plan, now time.Time) Result {
 			cmp.Compare(a.EmergencyPeriod, b.EmergencyPeriod))
 	})
 	return res
+}
+
+func keyOf(cs v1.CodeStatus) statusKey {
+	return statusKey{cs.LockID, cs.Slot, Ref{StayID: cs.StayID, EmergencyUnitID: cs.EmergencyUnitID, EmergencyPeriod: cs.EmergencyPeriod}}
+}
+
+// carryUnsent records every removal in res that names a stay or an emergency code, as first read
+// back gone, and adds to res each one recorded earlier that res no longer reports (its stay left
+// the schedule), with the time it was read back gone. A removal is carried until a report with it
+// is accepted, while its lock is still in the plan, and for at most maxUnsentAge. A code nobody
+// accounts for is never carried: it names neither a stay nor a unit. Callers hold r.mu.
+func (r *Reconciler) carryUnsent(res *Result, entityOf map[int64]string, now time.Time) {
+	reported := map[statusKey]bool{}
+	for _, cs := range res.Codes {
+		k := keyOf(cs)
+		reported[k] = true
+		if _, ok := r.unsent[k]; !ok && cs.State == v1.CodeRemoved && !k.Ref.IsZero() {
+			r.unsent[k] = cs
+		}
+	}
+	for k, cs := range r.unsent {
+		if _, ok := entityOf[k.LockID]; !ok || now.Sub(cs.ObservedAt) > maxUnsentAge {
+			delete(r.unsent, k)
+			continue
+		}
+		if !reported[k] {
+			res.Codes = append(res.Codes, cs)
+		}
+	}
+}
+
+// Delivered tells the reconciler that a report carrying codes was accepted: the removals among
+// them are no longer carried.
+func (r *Reconciler) Delivered(codes []v1.CodeStatus) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, cs := range codes {
+		delete(r.unsent, keyOf(cs))
+	}
 }
 
 // Uncleared lists the locks in p whose owned slots are not all read back empty.

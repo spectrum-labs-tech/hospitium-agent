@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/spectrum-labs-tech/hospitium-agent/internal/access/locks"
 	"github.com/spectrum-labs-tech/hospitium-agent/internal/access/service"
 	"github.com/spectrum-labs-tech/hospitium-agent/internal/access/sim"
+	"github.com/spectrum-labs-tech/hospitium-agent/internal/state"
 )
 
 func TestParseAccessFlags(t *testing.T) {
@@ -45,6 +47,9 @@ func TestParseAccessFlags(t *testing.T) {
 		{"simulated, but given Home Assistant too", append(with(), "--simulate"), "drop --ha-url"},
 		{"an unknown fault", []string{"--simulate", "--simulate-fault", "ignore-set,on-fire"}, "on-fire"},
 		{"a fault without --simulate", append(with(), "--simulate-fault", "unreachable"), "needs --simulate"},
+		{"simulated with a fixed interval", []string{"--simulate", "--simulate-interval", "2s"}, ""},
+		{"a fixed interval without --simulate", append(with(), "--simulate-interval", "2s"), "needs --simulate"},
+		{"a fixed interval too short", []string{"--simulate", "--simulate-interval", "1ms"}, "at least"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -87,8 +92,10 @@ func TestSimulatedWiring(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := &service.Service{Locks: &locks.Reconciler{}, Climate: &climate.Reconciler{}, Clock: clock.System{}}
-	simulated(svc, c.faults)
+	svc := &service.Service{Dir: state.Dir(t.TempDir()), Locks: &locks.Reconciler{}, Climate: &climate.Reconciler{}, Clock: clock.System{}}
+	if err := simulated(context.Background(), svc, c.faults); err != nil {
+		t.Fatal(err)
+	}
 	sl, ok := svc.Locks.Driver.(*sim.Locks)
 	if !ok {
 		t.Fatalf("lock driver %T", svc.Locks.Driver)
@@ -103,5 +110,74 @@ func TestSimulatedWiring(t *testing.T) {
 	}
 	if svc.Clock != (clock.Fixed{Sync: clock.SyncYes}) {
 		t.Fatalf("clock %+v", svc.Clock)
+	}
+}
+
+// What the simulated devices hold is kept in the state directory and comes back after a restart,
+// as a real lock keeps its codes while the hub restarts: on the lock and in what a read returns,
+// with the run's faults on the restored locks too. Empty slots aren't written.
+func TestSimulatedDevicesSurviveARestart(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dir := state.Dir(t.TempDir())
+	start := func(faults ...string) (*sim.Locks, *sim.Climate) {
+		t.Helper()
+		svc := &service.Service{Dir: dir, Locks: &locks.Reconciler{}, Climate: &climate.Reconciler{}}
+		if err := simulated(ctx, svc, faults); err != nil {
+			t.Fatal(err)
+		}
+		return svc.Locks.Driver.(*sim.Locks), svc.Climate.Driver.(*sim.Climate)
+	}
+	sl, sc := start()
+	if err := sl.SetCode(ctx, "lock.front", 11, "482913"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sl.SetCode(ctx, "lock.front", 12, "551200"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sl.ClearCode(ctx, "lock.front", 12); err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.SetMode(ctx, "climate.head1", "heat"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.SetTarget(ctx, "climate.head1", 21); err != nil {
+		t.Fatal(err)
+	}
+
+	var file simulatedDevices
+	if ok, err := dir.Load(simulatedDevicesFile, &file); err != nil || !ok {
+		t.Fatalf("devices file: ok=%v err=%v", ok, err)
+	}
+	if got := file.Locks["lock.front"]; len(got) != 1 || got[11] != (simSlot{InUse: true, Code: "482913"}) {
+		t.Fatalf("lock.front in the file: %+v, want slot 11 only", got)
+	}
+
+	sl2, sc2 := start("ignore-set")
+	l := sl2.Get("lock.front")
+	if l.Slots[11].Code != "482913" || l.Cache[11].Code != "482913" || l.Slots[12].InUse {
+		t.Fatalf("restored lock: slots %+v cache %+v", l.Slots, l.Cache)
+	}
+	if !l.IgnoreSets {
+		t.Fatal("a restored lock must carry the run's faults")
+	}
+	if got, _ := sl2.Read(ctx, "lock.front", 11); got.Code != "482913" {
+		t.Fatalf("read after restart: %+v", got)
+	}
+	if d := sc2.Get("climate.head1"); d.Mode != "heat" || d.TargetC == nil || *d.TargetC != 21 {
+		t.Fatalf("restored climate device: %+v", d)
+	}
+}
+
+// A damaged devices file stops the simulated service rather than starting with empty locks.
+func TestSimulatedDevicesFileDamaged(t *testing.T) {
+	t.Parallel()
+	dir := state.Dir(t.TempDir())
+	if err := os.WriteFile(dir.Path(simulatedDevicesFile), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svc := &service.Service{Dir: dir, Locks: &locks.Reconciler{}, Climate: &climate.Reconciler{}}
+	if err := simulated(context.Background(), svc, nil); err == nil {
+		t.Fatal("a damaged devices file must be refused")
 	}
 }
