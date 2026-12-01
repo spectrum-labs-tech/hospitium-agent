@@ -112,3 +112,28 @@ func TestWaitStopsWithItsContext(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestReadSecretReadsTheAgentsSecretAndNeverMakesOne(t *testing.T) {
+	t.Parallel()
+	dir := state.Dir(t.TempDir())
+	if _, err := ReadSecret(dir.Path(SecretFile)); err == nil {
+		t.Fatal("a missing secret must be an error: the access service never makes the hub a new identity")
+	}
+	if _, err := os.Stat(dir.Path(SecretFile)); err == nil {
+		t.Fatal("ReadSecret created a secret")
+	}
+	want, err := Secret(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadSecret(dir.Path(SecretFile))
+	if err != nil || string(got) != string(want) {
+		t.Fatalf("got %v %v", got, err)
+	}
+	if err := os.WriteFile(dir.Path(SecretFile), []byte(`{"secret":"short"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadSecret(dir.Path(SecretFile)); err == nil {
+		t.Fatal("a damaged secret must be refused")
+	}
+}

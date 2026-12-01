@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package client
+
+import (
+	"context"
+	"net/http"
+	"net/url"
+	"strconv"
+
+	v1 "github.com/spectrum-labs-tech/hospitium-protocol/v1"
+)
+
+// The access service's endpoints (protocol v0.11.0). A Client made with an access token uses
+// these; the control plane refuses an access token on agent endpoints and the reverse.
+
+// AccessClaim asks whether the hub's owner has turned access on for it: the access credential
+// once (200), or pending with when to ask again (202).
+func (c *Client) AccessClaim(ctx context.Context, req v1.ClaimRequest) (v1.AccessEnrollResponse, *v1.ClaimPending, error) {
+	var res v1.AccessEnrollResponse
+	pending, err := c.claim(ctx, v1.PathAccessClaim, req, &res)
+	return res, pending, err
+}
+
+// AccessSchedule polls for a schedule newer than have (0 when the hub holds none).
+func (c *Client) AccessSchedule(ctx context.Context, have int64) (v1.AccessScheduleResponse, error) {
+	var res v1.AccessScheduleResponse
+	q := url.Values{v1.QueryAccessHave: {strconv.FormatInt(have, 10)}}
+	err := c.do(ctx, http.MethodGet, v1.PathAccessSchedule+"?"+q.Encode(), nil, &res)
+	return res, err
+}
+
+// AccessReport posts the access service's whole view.
+func (c *Client) AccessReport(ctx context.Context, r v1.AccessReport) error {
+	return c.do(ctx, http.MethodPost, v1.PathAccessReport, r, nil)
+}

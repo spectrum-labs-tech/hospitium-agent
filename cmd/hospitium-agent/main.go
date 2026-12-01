@@ -7,6 +7,8 @@
 //	hospitium-agent run --local /etc/hospitium-agent/desired.json   (standalone, no control plane)
 //	hospitium-agent check --tv 10.0.50.21:5555 [--launcher-apk ... --reboots 5 --clear com.netflix.ninja --yes]
 //	hospitium-agent claim-code   (prints the code for the hub's label)
+//	hospitium-agent access --server https://hospitium.example --ha-url ws://... --ha-token-file ...
+//	                             (the access service: a separate process for door codes and climate)
 //	hospitium-agent version
 package main
 
@@ -61,6 +63,8 @@ func main() {
 		err = checkTV(ctx, os.Args[2:], os.Stdout)
 	case "claim-code":
 		err = claimCode(os.Args[2:], os.Stdout)
+	case "access":
+		err = access(ctx, os.Args[2:])
 	case "version":
 		fmt.Println(version)
 	default:
@@ -74,7 +78,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: hospitium-agent enroll|run|check|claim-code|version [flags]")
+	fmt.Fprintln(os.Stderr, "usage: hospitium-agent enroll|run|check|claim-code|access|version [flags]")
 	os.Exit(2)
 }
 

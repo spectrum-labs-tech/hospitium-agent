@@ -10,9 +10,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"time"
 
 	v1 "github.com/spectrum-labs-tech/hospitium-protocol/v1"
@@ -36,11 +38,7 @@ func Secret(dir state.Dir) ([]byte, error) {
 		return nil, err
 	}
 	if ok {
-		b, err := base64.RawURLEncoding.DecodeString(f.Secret)
-		if err != nil || len(b) != v1.ClaimSecretBytes {
-			return nil, fmt.Errorf("%s is damaged; delete it to make a new secret (the hub then has a new claim code)", dir.Path(SecretFile))
-		}
-		return b, nil
+		return decodeSecret(f, dir.Path(SecretFile))
 	}
 	b := make([]byte, v1.ClaimSecretBytes)
 	if _, err := rand.Read(b); err != nil {
@@ -50,6 +48,29 @@ func Secret(dir state.Dir) ([]byte, error) {
 		return nil, err
 	}
 	return b, nil
+}
+
+func decodeSecret(f secretFile, path string) ([]byte, error) {
+	b, err := base64.RawURLEncoding.DecodeString(f.Secret)
+	if err != nil || len(b) != v1.ClaimSecretBytes {
+		return nil, fmt.Errorf("%s is damaged; delete it to make a new secret (the hub then has a new claim code)", path)
+	}
+	return b, nil
+}
+
+// ReadSecret reads an existing claim secret file (the TV agent's) and never creates one: the
+// access service proves it runs on the same hub with the secret the agent made, so a missing file
+// is an error, not a reason to make a new identity.
+func ReadSecret(path string) ([]byte, error) {
+	b, err := os.ReadFile(path) //nolint:gosec // path is the operator's flag
+	if err != nil {
+		return nil, fmt.Errorf("read the hub's claim secret: %w", err)
+	}
+	var f secretFile
+	if err := json.Unmarshal(b, &f); err != nil {
+		return nil, fmt.Errorf("%s is damaged: %w", path, err)
+	}
+	return decodeSecret(f, path)
 }
 
 // Code is the hub's claim code, for its label.

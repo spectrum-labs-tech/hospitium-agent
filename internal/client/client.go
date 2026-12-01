@@ -149,33 +149,40 @@ func (c *Client) Download(ctx context.Context, rawURL, wantSHA256, dst string) e
 // once claimed (200), or pending with when to ask again (202).
 func (c *Client) Claim(ctx context.Context, req v1.ClaimRequest) (v1.EnrollResponse, *v1.ClaimPending, error) {
 	var res v1.EnrollResponse
+	pending, err := c.claim(ctx, v1.PathAgentClaim, req, &res)
+	return res, pending, err
+}
+
+// claim posts a claim request to path: 200 decodes the credential into out, 202 returns pending.
+// It sends no token: an unclaimed hub has none.
+func (c *Client) claim(ctx context.Context, path string, req v1.ClaimRequest, out any) (*v1.ClaimPending, error) {
 	b, err := json.Marshal(req)
 	if err != nil {
-		return res, nil, err
+		return nil, err
 	}
-	hr, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+v1.PathAgentClaim, bytes.NewReader(b))
+	hr, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+path, bytes.NewReader(b))
 	if err != nil {
-		return res, nil, err
+		return nil, err
 	}
 	hr.Header.Set("User-Agent", c.UserAgent)
 	hr.Header.Set("Accept", "application/json")
 	hr.Header.Set("Content-Type", "application/json")
 	resp, err := c.HTTP.Do(hr)
 	if err != nil {
-		return res, nil, err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
 	case http.StatusOK:
-		return res, nil, json.NewDecoder(resp.Body).Decode(&res)
+		return nil, json.NewDecoder(resp.Body).Decode(out)
 	case http.StatusAccepted:
 		var p v1.ClaimPending
 		if err := json.NewDecoder(resp.Body).Decode(&p); err != nil {
-			return res, nil, err
+			return nil, err
 		}
-		return res, &p, nil
+		return &p, nil
 	default:
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return res, nil, &HTTPError{Status: resp.StatusCode, Body: strings.TrimSpace(string(body))}
+		return nil, &HTTPError{Status: resp.StatusCode, Body: strings.TrimSpace(string(body))}
 	}
 }

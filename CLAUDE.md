@@ -9,7 +9,12 @@ A Raspberry Pi agent that keeps Google TVs at a desired state over ADB, pulled f
 - **This repo is public.** Never reference private repositories, deployments, hostnames, infrastructure,
   customers, properties or secrets paths, and never name the operator's other products. Examples use
   `.example` domains and RFC 1918 addresses.
-- **The agent only manages TVs.** No guest interface, reservations, guest data or smart-home control here.
+- **The TV agent only manages TVs.** No guest interface, reservations, guest data or smart-home control in it.
+- **The access service is a separate process** (`hospitium-agent access`, `internal/access`): it keeps door codes and
+  heating and cooling in step with stays, from a schedule stored on disk, through a local Home Assistant. It has its own
+  credential and state directory. The TV agent's packages never import `internal/access`, nor the reverse, beyond shared
+  plumbing (`internal/state`, `internal/client`, `internal/claim`); `internal/access/imports_test.go` enforces it. A
+  schedule carries no guest personal data. Everything in it is simulated only until a line in the README says otherwise.
 - **Closed action set.** `tv.Device` has no generic shell method and the protocol has no shell operation.
   Every new TV action is a named, reviewed method. Shell arguments are always quoted (`shellQuote`).
 - **Observe, diff, act, verify.** Reconciliation reads first and changes only what differs; a compliant TV

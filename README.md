@@ -2,7 +2,7 @@
 
 A small Go agent for Raspberry Pi that keeps Google TVs at the configuration Hospitium asks for, over ADB. Licensed Apache-2.0.
 
-**Its only job is managing TVs.** It doesn't serve the guest interface, handle reservations or talk to Home Assistant. TVs work normally without it.
+**The agent's only job is managing TVs.** It doesn't serve the guest interface, handle reservations or talk to Home Assistant. TVs work normally without it. The same binary also carries a separate [access service](#access-service-simulated-only) for door codes and climate, which runs as its own process and shares nothing with the TV agent but plumbing.
 
 It runs in one of two modes:
 
@@ -114,6 +114,7 @@ hospitium-agent enroll --server URL --token TOKEN [--state-dir DIR]
 hospitium-agent claim-code [--state-dir DIR]
 hospitium-agent run [--server URL] [--local FILE] [--adb PATH] [--interval 45s] [--once] [--simulate] [--debug]
 hospitium-agent check --tv HOST:PORT [--launcher-apk FILE] [--strategy auto] [--reboots N] [--clear PKG,PKG] [--out FILE] [--yes]
+hospitium-agent access --server URL --ha-url WS_URL --ha-token-file FILE [--state-dir DIR] [--claim-secret-file FILE] [--debug]
 hospitium-agent version
 ```
 
@@ -137,6 +138,47 @@ Anything that changes the TV needs `--yes`. It reboots the TV and signs apps out
 while a guest is staying**.
 
 `--simulate` manages in-memory simulated TVs, which persist to `simulated-tvs.json` in the state dir, so you can develop and demo without hardware. Simulated behavior is modeled on documented Android behavior and **is not evidence of real-device behavior**.
+
+## Access service (simulated only)
+
+> **Nothing here has run against real hardware or a real Home Assistant.** Every behavior below
+> is exercised only by unit tests against a simulator and a fake Home Assistant WebSocket server
+> written for those tests. No lock, thermostat, mini split or Home Assistant installation has been
+> driven by this code. Treat every statement in this section as `[sim]`.
+
+`hospitium-agent access` is a second, separate process on the hub. It keeps door-lock codes and
+heating and cooling in step with stays, by driving a local Home Assistant over its WebSocket API.
+It has its own state directory (default `/var/lib/hospitium-access`, never the TV agent's), its
+own credential, and never touches a TV; the TV agent never sees a stay.
+
+```bash
+hospitium-agent access --server https://hospitium.example.com \
+  --ha-url ws://10.0.50.2:8123/api/websocket --ha-token-file /etc/hospitium-access/ha-token \
+  --claim-secret-file /var/lib/hospitium-agent/claim-secret.json
+```
+
+- **Claiming:** with no credential it polls `/v1/access/claim` with the hub's claim secret (the
+  one the TV agent made; it is only read) until the owner turns access on.
+- **Every pass** it pulls the schedule (`/v1/access/schedule?have=N`), stores it (a lower version is
+  refused), judges its clock, reconciles locks and climate, and posts a report. With the control
+  plane unreachable it carries on from the stored schedule.
+- **Codes** go on a lock only from the stay's access start until its access end, never earlier and
+  never removed earlier. Every store or clear is verified: send, wait, refresh the slot from the
+  lock, read it back, compare. One command at a time per lock. It owns only the emergency and stay
+  slots the schedule names, removes anything in them it can't account for, and never reads,
+  changes or reports any other slot. A lock serving several units takes its emergency codes from
+  the first unit in its list.
+- **Clock:** trusted when synchronized since boot, or with a hardware clock whose time is not
+  behind the last time it recorded nor the schedule's server time. Untrusted, it adds nothing,
+  removes nothing, and holds climate where it is inside the hard limits.
+- **Climate:** the unit's mode on every device in it, never opposing modes on one outdoor unit,
+  setback when vacant, back to the occupied target before the next check-in, guests kept to their
+  range, hard limits always.
+- **Removed hub** (HTTP 410): it removes every code it owns from every lock (retrying a lock it
+  can't reach, for ever), forgets its credential and schedule, and waits to be claimed again.
+
+The Home Assistant token is read from a file and never logged. Home Assistant needs a user able
+to write lock codes, which recent versions limit to administrators.
 
 ## State directory
 
