@@ -17,8 +17,9 @@ import (
 // about owned slots. Implementations must be safe for concurrent use on different entities; the
 // reconciler never sends two commands to one entity at once.
 type Driver interface {
-	// Status reports whether the lock answers, and its battery when known.
-	Status(ctx context.Context, entity string) (Info, error)
+	// Status reports whether the lock answers, and its battery when known: read from
+	// batteryEntity when that is set, otherwise from the lock entity itself.
+	Status(ctx context.Context, entity, batteryEntity string) (Info, error)
 	// SetCode sends code to slot. Returning nil means sent, not stored.
 	SetCode(ctx context.Context, entity string, slot int, code string) error
 	// ClearCode sends a clear of slot. Returning nil means sent, not cleared.
@@ -212,7 +213,7 @@ func (r *Reconciler) passLock(ctx context.Context, m *lockMemory, lp LockPlan, p
 	var info Info
 	err := r.call(ctx, func(ctx context.Context) error {
 		var err error
-		info, err = r.Driver.Status(ctx, lp.Entity)
+		info, err = r.Driver.Status(ctx, lp.Entity, lp.BatteryEntity)
 		return err
 	})
 	m.reachable = err == nil && info.Reachable
@@ -221,7 +222,7 @@ func (r *Reconciler) passLock(ctx context.Context, m *lockMemory, lp LockPlan, p
 		log.WarnContext(ctx, "lock unreachable", "err", err)
 		for _, sp := range lp.Slots {
 			if sm := m.slot(sp.Slot); !sm.holds(sp) {
-				sm.Reason = ReasonUnreachable
+				sm.Reason = v1.ReasonLockUnreachable
 			}
 		}
 		return
@@ -325,6 +326,13 @@ func (r *Reconciler) refreshRead(ctx context.Context, entity string, slot int) (
 // write sends one store or clear and verifies it: wait, refresh from the lock, read, compare, a
 // few times. An unchanged slot or no answer is a failure.
 func (r *Reconciler) write(ctx context.Context, log *slog.Logger, entity string, sm *slotMemory, sp SlotPlan) {
+	log = log.With(refAttrs(sp.Slot, sp.Ref)...)
+	if sp.Want == Code && sp.Code == "" {
+		// The planner never asks for this; an empty code must reach no lock, where it could
+		// read as a clear.
+		sm.Reason = ReasonNoCode
+		return
+	}
 	var err error
 	if sp.Want == Code {
 		err = r.call(ctx, func(ctx context.Context) error { return r.Driver.SetCode(ctx, entity, sp.Slot, sp.Code) })
@@ -332,9 +340,14 @@ func (r *Reconciler) write(ctx context.Context, log *slog.Logger, entity string,
 		err = r.call(ctx, func(ctx context.Context) error { return r.Driver.ClearCode(ctx, entity, sp.Slot) })
 	}
 	if err != nil {
-		sm.Reason = ReasonNoAnswer
-		log.WarnContext(ctx, "lock command failed", "slot", sp.Slot, "err", err)
+		sm.Reason = v1.ReasonNoAnswer
+		log.WarnContext(ctx, "lock command failed", "err", err)
 		return
+	}
+	if sp.Want == Code {
+		log.InfoContext(ctx, "lock code set")
+	} else {
+		log.InfoContext(ctx, "lock code clear sent")
 	}
 	answered := false
 	for range max(r.VerifyReads, 1) {
@@ -349,17 +362,33 @@ func (r *Reconciler) write(ctx context.Context, log *slog.Logger, entity string,
 		r.learn(sm, s, sp)
 		if s.matches(sp) {
 			sm.Reason = ""
-			log.InfoContext(ctx, "lock slot verified", "slot", sp.Slot, "in_use", s.InUse)
+			if sp.Want == Code {
+				log.InfoContext(ctx, "lock code confirmed")
+			} else {
+				log.InfoContext(ctx, "lock code removed")
+			}
 			return
 		}
 	}
 	if answered {
-		sm.Reason = ReasonNotConfirmed
+		sm.Reason = v1.ReasonNotConfirmed
 	} else {
-		sm.Reason = ReasonNoAnswer
+		sm.Reason = v1.ReasonNoAnswer
 		sm.Read = false
 	}
-	log.WarnContext(ctx, "lock slot not verified", "slot", sp.Slot, "reason", sm.Reason, "attempt", sm.Attempts)
+	log.WarnContext(ctx, "lock slot not verified", "reason", sm.Reason, "attempt", sm.Attempts)
+}
+
+// refAttrs names a slot and whose code it is for a log line. The code itself is never logged.
+func refAttrs(slot int, ref Ref) []any {
+	out := []any{"slot", slot}
+	switch {
+	case ref.StayID != 0:
+		out = append(out, "stay_id", ref.StayID)
+	case ref.EmergencyUnitID != 0:
+		out = append(out, "emergency_unit_id", ref.EmergencyUnitID, "emergency_period", ref.EmergencyPeriod)
+	}
+	return out
 }
 
 // coveredBy reports whether an intent in the plan already reports the code in this slot (a closed
@@ -409,12 +438,12 @@ func (r *Reconciler) report(p Plan, now time.Time) Result {
 			if prev, ok := r.last[key]; ok {
 				cs.State = prev.State
 			}
-			cs.Reason = ReasonClockUntrusted
+			cs.Reason = v1.ReasonClockUntrusted
 		case Open:
 			if sm != nil && sm.Read && sm.Content.InUse && sm.Content.Code == in.Code {
 				cs.State = v1.CodeConfirmed
 			} else {
-				cs.State, cs.Reason = v1.CodeFailed, ReasonNotConfirmed
+				cs.State, cs.Reason = v1.CodeFailed, v1.ReasonNotConfirmed
 				if sm != nil && sm.Reason != "" {
 					cs.Reason = sm.Reason
 				}
@@ -423,7 +452,7 @@ func (r *Reconciler) report(p Plan, now time.Time) Result {
 			if sm != nil && sm.Read && (!sm.Content.InUse || sm.Content.Code != in.Code) {
 				cs.State = v1.CodeRemoved
 			} else {
-				cs.State, cs.Reason = v1.CodeRemoveFailed, ReasonNotConfirmed
+				cs.State, cs.Reason = v1.CodeRemoveFailed, v1.ReasonNotConfirmed
 				if sm != nil && sm.Reason != "" {
 					cs.Reason = sm.Reason
 				}
@@ -442,12 +471,12 @@ func (r *Reconciler) report(p Plan, now time.Time) Result {
 			cs := v1.CodeStatus{StayID: o.Ref.StayID, EmergencyUnitID: o.Ref.EmergencyUnitID,
 				EmergencyPeriod: o.Ref.EmergencyPeriod, LockID: lp.LockID, Slot: slot, ObservedAt: now}
 			if o.Ref.IsZero() {
-				cs.Reason = ReasonUnaccounted
+				cs.Reason = v1.ReasonUnaccountedCode
 			}
 			sm := m.slots[slot]
 			switch {
 			case !p.Trusted:
-				cs.State, cs.Reason = v1.CodeRemoveFailed, ReasonClockUntrusted
+				cs.State, cs.Reason = v1.CodeRemoveFailed, v1.ReasonClockUntrusted
 			case sm != nil && sm.Read && (!sm.Content.InUse || sm.Content.Code != o.Code):
 				cs.State = v1.CodeRemoved
 				delete(m.orphans, slot)

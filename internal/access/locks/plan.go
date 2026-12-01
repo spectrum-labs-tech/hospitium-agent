@@ -49,7 +49,9 @@ type SlotPlan struct {
 type LockPlan struct {
 	LockID int64
 	Entity string
-	Slots  []SlotPlan
+	// BatteryEntity is where the lock's battery is read; empty means on the lock itself.
+	BatteryEntity string
+	Slots         []SlotPlan
 }
 
 // Phase is where a code the schedule names stands in time.
@@ -80,21 +82,15 @@ type Plan struct {
 	Intents []Intent
 }
 
-// Reasons a code can't be placed. They go in CodeStatus.Reason.
+// Reasons a code can't be placed that the protocol has no constant for (consumers tolerate
+// reasons they don't know). Every other reason is the protocol's (v1.Reason*).
 const (
-	ReasonSlotNotOwned   = "slot_not_owned"        // the stay's slot isn't one of the lock's stay slots
-	ReasonUnknownLock    = "unknown_lock"          // the stay names a lock the schedule doesn't have
-	ReasonNotServing     = "lock_not_serving_unit" // the lock serves none of the stay's units
-	ReasonCodeFormat     = "code_format"           // not digits, or not the lock's code length
-	ReasonSlotConflict   = "slot_conflict"         // another open stay holds the slot
-	ReasonDuplicateCode  = "duplicate_code"        // the same code is already wanted in another slot of this lock
-	ReasonBadSecret      = "bad_emergency_secret"  // the unit's emergency secret doesn't decode
-	ReasonInvalidLock    = "invalid_lock"          // the lock's code length or slots make no sense
-	ReasonNotConfirmed   = "not_confirmed"         // written, but the read-back didn't show it
-	ReasonNoAnswer       = "no_answer"             // the lock didn't answer the read-back
-	ReasonUnreachable    = "lock_unreachable"      // the lock or Home Assistant didn't answer
-	ReasonClockUntrusted = "clock_untrusted"       // nothing added or removed until the clock is trusted
-	ReasonUnaccounted    = "unaccounted_code"      // a code in an owned slot that no stay or emergency period explains
+	ReasonSlotNotOwned = "slot_not_owned"       // the stay's slot isn't one of the lock's stay slots
+	ReasonUnknownLock  = "unknown_lock"         // the stay names a lock the schedule doesn't have
+	ReasonCodeFormat   = "code_format"          // not digits, or not the lock's code length
+	ReasonNoCode       = "no_code"              // a slot was named with an empty code: never stored, never "remove"
+	ReasonBadSecret    = "bad_emergency_secret" // the unit's emergency secret doesn't decode
+	ReasonInvalidLock  = "invalid_lock"         // the lock's code length or slots make no sense
 )
 
 // maxOwnedSlots bounds how many slots one lock may give the service; a schedule asking for more is
@@ -160,6 +156,10 @@ func ValidCode(code string, n int) bool {
 //     is reported failed (slot_conflict). The control plane should never send this.
 //   - The same code wanted twice on one lock: the later one is reported failed (duplicate_code),
 //     since locks refuse a duplicate.
+//   - A slot named with an empty code is reported failed (no_code) and is never stored. While
+//     the stay's access is open the slot is held as it is: an empty code is not "remove" either
+//     (unless a closed stay names the same slot, whose code is being removed).
+//     A stay with an empty code and no slots names no lock at all; it only drives climate.
 //   - Everything else in an owned slot is Empty, so whatever the schedule doesn't account for is removed.
 func PlanLocks(s *v1.AccessSchedule, now time.Time, trusted bool) Plan {
 	p := Plan{Trusted: trusted}
@@ -191,7 +191,7 @@ func PlanLocks(s *v1.AccessSchedule, now time.Time, trusted bool) Plan {
 
 	for _, l := range s.Locks {
 		owned := OwnedSlots(l)
-		lp := LockPlan{LockID: l.LockID, Entity: l.Entity}
+		lp := LockPlan{LockID: l.LockID, Entity: l.Entity, BatteryEntity: l.BatteryEntity}
 		valid := owned != nil && l.CodeLength >= 4 && l.CodeLength <= 10 && l.Entity != ""
 		if !valid {
 			// Touch nothing on a lock described this badly; report every stay on it.
@@ -222,6 +222,17 @@ func PlanLocks(s *v1.AccessSchedule, now time.Time, trusted bool) Plan {
 				}
 			}
 			return false
+		}
+
+		// Slots a closed stay names: whatever they hold is being removed, so a stay with an empty
+		// code never holds one of them (it would keep a departed guest's code alive).
+		closing := map[int]bool{}
+		for _, st := range stays {
+			for _, ss := range st.Slots {
+				if ss.LockID == l.LockID && trusted && !now.Before(st.AccessUntil) {
+					closing[ss.Slot] = true
+				}
+			}
 		}
 
 		// Emergency codes, from the first unit the lock serves.
@@ -270,15 +281,22 @@ func PlanLocks(s *v1.AccessSchedule, now time.Time, trusted bool) Plan {
 				case !isStaySlot(l, ss.Slot):
 					reason = ReasonSlotNotOwned
 				case !servesAny(l, st.UnitIDs):
-					reason = ReasonNotServing
+					reason = v1.ReasonLockNotServing
+				case st.Code == "":
+					reason = ReasonNoCode
 				case !ValidCode(st.Code, l.CodeLength):
 					reason = ReasonCodeFormat
 				case in.Phase == Open && want[ss.Slot].Want == Code:
-					reason = ReasonSlotConflict
+					reason = v1.ReasonSlotConflict
 				case in.Phase == Open && codeInUse(st.Code):
-					reason = ReasonDuplicateCode
+					reason = v1.ReasonDuplicateCode
 				}
-				if reason != "" && in.Phase != Closed {
+				if reason == ReasonNoCode && in.Phase == Open && want[ss.Slot].Want == Empty && !closing[ss.Slot] {
+					// An empty code is neither a code to store nor an order to clear: whatever the
+					// slot holds stays until the stay names a real code or its access ends.
+					want[ss.Slot].Want = Hold
+				}
+				if reason != "" && (in.Phase != Closed || reason == ReasonNoCode) {
 					in.Phase, in.Reason = Invalid, reason
 				}
 				if in.Phase == Open {
@@ -317,7 +335,7 @@ func WipePlan(locks []v1.AccessLock) Plan {
 		if owned == nil || l.Entity == "" {
 			continue
 		}
-		lp := LockPlan{LockID: l.LockID, Entity: l.Entity}
+		lp := LockPlan{LockID: l.LockID, Entity: l.Entity, BatteryEntity: l.BatteryEntity}
 		for _, s := range owned {
 			lp.Slots = append(lp.Slots, SlotPlan{Slot: s, Want: Empty})
 		}

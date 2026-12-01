@@ -26,13 +26,9 @@ const (
 	Unmanaged    Phase = "unmanaged" // the unit's climate isn't managed, or its settings are unusable
 )
 
-// Reasons, for logs (the protocol's ClimateStatus has no reason field yet).
-const (
-	ReasonNotManaged    = "not_managed"
-	ReasonUnknownMode   = "unknown_mode"
-	ReasonInvalidLimits = "invalid_limits"
-	ReasonGroupConflict = "group_mode_conflict"
-)
+// Desired.Reason holds the protocol's reasons (v1.ReasonSettingsInvalid, v1.ReasonGroupConflict),
+// reported in ClimateStatus.Reason. A device whose unit has no climate settings has no reason:
+// nothing is wanted of it.
 
 // Desired is one device's plan.
 type Desired struct {
@@ -48,7 +44,11 @@ type Desired struct {
 	// MinC..MaxC is where an observed target may sit without being put back: the guest range
 	// while occupied or preconditioning, exactly TargetC while vacant, the hard limits on Hold.
 	MinC, MaxC float64
-	Reason     string
+	// HardMinC..HardMaxC are the unit's hard limits; Limited is false when there are none to
+	// apply (Unmanaged).
+	HardMinC, HardMaxC float64
+	Limited            bool
+	Reason             string
 }
 
 // Tolerance absorbs rounding between units (a whole degree Fahrenheit is 0.56 C, so a target set
@@ -85,15 +85,18 @@ func PlanClimate(s *v1.AccessSchedule, now time.Time, trusted bool) []Desired {
 		u, ok := units[dev.UnitID]
 		switch {
 		case !ok || u.Climate == nil || dev.Entity == "":
-			d.Phase, d.Reason = Unmanaged, ReasonNotManaged
+			d.Phase = Unmanaged
 		case !validLimits(*u.Climate):
-			d.Phase, d.Reason = Unmanaged, ReasonInvalidLimits
+			d.Phase, d.Reason = Unmanaged, v1.ReasonSettingsInvalid
 		case u.Climate.Mode != v1.ClimateHeat && u.Climate.Mode != v1.ClimateCool && u.Climate.Mode != v1.ClimateOff:
-			d.Phase, d.Reason = Unmanaged, ReasonUnknownMode
+			d.Phase, d.Reason = Unmanaged, v1.ReasonSettingsInvalid
 		case !trusted:
 			d.Phase, d.MinC, d.MaxC = Hold, u.Climate.HardMinC, u.Climate.HardMaxC
 		default:
 			planUnit(&d, *u.Climate, unitPhase(s.Stays, dev.UnitID, now, u.Climate.PreconditionSeconds))
+		}
+		if d.Phase != Unmanaged {
+			d.HardMinC, d.HardMaxC, d.Limited = u.Climate.HardMinC, u.Climate.HardMaxC, true
 		}
 		out = append(out, d)
 	}
@@ -178,7 +181,7 @@ func resolveGroups(ds []Desired) {
 		mode := ds[winner].Mode
 		for _, i := range idx {
 			if ds[i].Mode != mode {
-				ds[i].Mode, ds[i].TargetC, ds[i].Reason = v1.ClimateOff, nil, ReasonGroupConflict
+				ds[i].Mode, ds[i].TargetC, ds[i].Reason = v1.ClimateOff, nil, v1.ReasonGroupConflict
 			}
 		}
 	}

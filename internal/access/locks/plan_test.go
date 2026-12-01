@@ -173,7 +173,7 @@ func TestPlanRefusesWhatCantBePlaced(t *testing.T) {
 		{"an emergency slot", func(s *v1.AccessSchedule) { s.Stays = []v1.AccessStay{stay(1, 1, from, until, "482913", 9)} }, 1, ReasonSlotNotOwned},
 		{"wrong length", func(s *v1.AccessSchedule) { s.Stays = []v1.AccessStay{stay(1, 1, from, until, "4829", 11)} }, 1, ReasonCodeFormat},
 		{"not digits", func(s *v1.AccessSchedule) { s.Stays = []v1.AccessStay{stay(1, 1, from, until, "48291a", 11)} }, 1, ReasonCodeFormat},
-		{"a unit the lock doesn't serve", func(s *v1.AccessSchedule) { s.Stays = []v1.AccessStay{stay(1, 3, from, until, "482913", 11)} }, 1, ReasonNotServing},
+		{"a unit the lock doesn't serve", func(s *v1.AccessSchedule) { s.Stays = []v1.AccessStay{stay(1, 3, from, until, "482913", 11)} }, 1, v1.ReasonLockNotServing},
 		{"a lock not in the schedule", func(s *v1.AccessSchedule) {
 			st := stay(1, 1, from, until, "482913", 11)
 			st.Slots[0].LockID = 99
@@ -181,10 +181,10 @@ func TestPlanRefusesWhatCantBePlaced(t *testing.T) {
 		}, 1, ReasonUnknownLock},
 		{"two open stays in one slot: the later start loses", func(s *v1.AccessSchedule) {
 			s.Stays = []v1.AccessStay{stay(2, 1, from.Add(30*time.Minute), until, "111222", 11), stay(1, 1, from, until, "482913", 11)}
-		}, 2, ReasonSlotConflict},
+		}, 2, v1.ReasonSlotConflict},
 		{"the same code twice on a lock", func(s *v1.AccessSchedule) {
 			s.Stays = []v1.AccessStay{stay(1, 1, from, until, "482913", 11), stay(2, 2, from.Add(time.Minute), until, "482913", 12)}
-		}, 2, ReasonDuplicateCode},
+		}, 2, v1.ReasonDuplicateCode},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -235,6 +235,101 @@ func TestWipePlanEmptiesEveryOwnedSlot(t *testing.T) {
 	for _, sp := range p.Locks[0].Slots {
 		if sp.Want != Empty {
 			t.Fatalf("slot %d: %v", sp.Slot, sp.Want)
+		}
+	}
+}
+
+// An empty code is never stored and never an order to clear: while the stay's access is open the
+// slot is held as it is, and the stay is reported failed.
+func TestPlanEmptyCode(t *testing.T) {
+	t.Parallel()
+	from, until := t0, t0.Add(48*time.Hour)
+	cases := []struct {
+		name       string
+		stays      []v1.AccessStay
+		at         time.Time
+		wantWant   Want
+		wantIntent bool
+	}{
+		{"open, with a slot: held, not cleared", []v1.AccessStay{stay(1, 1, from, until, "", 11)}, from.Add(time.Hour), Hold, true},
+		{"waiting, with a slot: nothing to hold", []v1.AccessStay{stay(1, 1, from, until, "", 11)}, from.Add(-time.Hour), Empty, true},
+		{"closed, with a slot: emptied because access ended", []v1.AccessStay{stay(1, 1, from, until, "", 11)}, until.Add(time.Hour), Empty, true},
+		{"no code and no slots: names no lock at all", []v1.AccessStay{func() v1.AccessStay {
+			s := stay(1, 1, from, until, "", 11)
+			s.Slots = nil
+			return s
+		}()}, from.Add(time.Hour), Empty, false},
+		{"a departed stay's slot is not held for it", []v1.AccessStay{
+			stay(2, 1, from.Add(-72*time.Hour), from.Add(-time.Hour), "135790", 11),
+			stay(1, 1, from, until, "", 11),
+		}, from.Add(time.Hour), Empty, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			s := baseSchedule()
+			s.Stays = c.stays
+			p := PlanLocks(s, c.at, true)
+			sp, _ := slotPlan(p, 10, 11)
+			if sp.Want != c.wantWant || sp.Code != "" {
+				t.Fatalf("slot 11: %+v, want %v and no code", sp, c.wantWant)
+			}
+			in, ok := intentFor(p, Ref{StayID: 1})
+			if ok != c.wantIntent {
+				t.Fatalf("intent %+v present=%v, want %v", in, ok, c.wantIntent)
+			}
+			if ok && (in.Phase != Invalid || in.Reason != ReasonNoCode) {
+				t.Fatalf("intent %+v, want invalid %s", in, ReasonNoCode)
+			}
+		})
+	}
+}
+
+// A stay's code outlives its checkout: it leaves the lock at AccessUntil, never at CheckOut.
+func TestPlanKeepsTheCodeUntilAccessUntil(t *testing.T) {
+	t.Parallel()
+	checkOut := t0.Add(48 * time.Hour)
+	st := stay(1, 1, t0, checkOut.Add(30*time.Minute), "482913", 11)
+	st.CheckOut = checkOut
+	for _, c := range []struct {
+		name string
+		at   time.Time
+		want Want
+	}{
+		{"at checkout", checkOut, Code},
+		{"in the grace after checkout", checkOut.Add(29 * time.Minute), Code},
+		{"at access end", checkOut.Add(30 * time.Minute), Empty},
+	} {
+		s := baseSchedule()
+		s.Stays = []v1.AccessStay{st}
+		if sp, _ := slotPlan(PlanLocks(s, c.at, true), 10, 11); sp.Want != c.want {
+			t.Errorf("%s: slot 11 %v, want %v", c.name, sp.Want, c.want)
+		}
+	}
+}
+
+func TestAttributeUnlocks(t *testing.T) {
+	t.Parallel()
+	start := time.Unix(100*week, 0).UTC()
+	at := start.Add(72 * time.Hour)
+	s := baseSchedule()
+	s.Stays = []v1.AccessStay{stay(7, 1, at.Add(-time.Hour), at.Add(time.Hour), "482913", 12)}
+	cases := []struct {
+		name string
+		u    Unlock
+		ref  Ref
+		ok   bool
+	}{
+		{"a stay's slot", Unlock{Entity: "lock.front", Slot: 12, At: at}, Ref{StayID: 7}, true},
+		{"the emergency slot", Unlock{Entity: "lock.front", Slot: 9, At: at}, Ref{EmergencyUnitID: 1, EmergencyPeriod: 100}, true},
+		{"an owner's slot", Unlock{Entity: "lock.front", Slot: 2, At: at}, Ref{}, false},
+		{"a stay's slot outside its access", Unlock{Entity: "lock.front", Slot: 12, At: at.Add(2 * time.Hour)}, Ref{}, false},
+		{"another lock", Unlock{Entity: "lock.back", Slot: 12, At: at}, Ref{}, false},
+	}
+	for _, c := range cases {
+		lockID, ref, ok := Attribute(s, c.u)
+		if ok != c.ok || ref != c.ref || (ok && lockID != 10) {
+			t.Errorf("%s: lock %d ref %+v ok %v, want %+v %v", c.name, lockID, ref, ok, c.ref, c.ok)
 		}
 	}
 }

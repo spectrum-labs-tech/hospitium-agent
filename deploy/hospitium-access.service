@@ -1,0 +1,42 @@
+[Unit]
+Description=Hospitium access service (door codes and climate, simulated only until verified)
+Documentation=https://github.com/spectrum-labs-tech/hospitium-agent
+Wants=network-online.target
+After=network-online.target hospitium-agent.service
+
+[Service]
+Type=simple
+# Its own user: it shares nothing with the TV agent's user.
+User=hospitium-access
+Group=hospitium-access
+Environment=HOME=/var/lib/hospitium-access
+Environment=HOSPITIUM_ACCESS_STATE_DIR=/var/lib/hospitium-access
+# HOSPITIUM_SERVER, HOSPITIUM_ACCESS_HA_URL and HOSPITIUM_ACCESS_HA_TOKEN_FILE (a file of mode
+# 0600 owned by hospitium-access), written by install.sh --access.
+EnvironmentFile=/etc/hospitium-access/access.env
+# The hub's claim secret, made by the TV agent. systemd reads it as root and hands this service a
+# private copy in its credentials directory (%d), so the service needs no permission on the
+# agent's files, can't write the original, and can't see the agent's state directory at all.
+LoadCredential=claim-secret.json:/var/lib/hospitium-agent/claim-secret.json
+ExecStart=/usr/local/bin/hospitium-agent access --claim-secret-file %d/claim-secret.json
+Restart=always
+RestartSec=10
+
+# Hardening: the service only needs its state dir, its token, and the network (the control plane
+# and the local Home Assistant).
+StateDirectory=hospitium-access
+StateDirectoryMode=0700
+InaccessiblePaths=-/var/lib/hospitium-agent
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

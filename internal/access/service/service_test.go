@@ -70,6 +70,8 @@ type fakeCP struct {
 	serverTime time.Time
 	haves      []int64
 	reports    []v1.AccessReport
+	// rejectReports answers reports with 500 (they are recorded all the same).
+	rejectReports bool
 }
 
 func (c *fakeCP) handler(t *testing.T) http.Handler {
@@ -124,6 +126,10 @@ func (c *fakeCP) handler(t *testing.T) http.Handler {
 			var rep v1.AccessReport
 			_ = json.NewDecoder(r.Body).Decode(&rep)
 			c.reports = append(c.reports, rep)
+			if c.rejectReports {
+				write(http.StatusInternalServerError, map[string]string{"error": "try later"})
+				return
+			}
 			write(http.StatusNoContent, nil)
 		default:
 			http.NotFound(w, r)
@@ -369,7 +375,7 @@ func TestUntrustedClockChangesNothing(t *testing.T) {
 			if rep.ClockTrusted {
 				t.Fatal("reported clock_trusted")
 			}
-			if st, reason := codeState(rep, 100); st != v1.CodeConfirmed || reason != locks.ReasonClockUntrusted {
+			if st, reason := codeState(rep, 100); st != v1.CodeConfirmed || reason != v1.ReasonClockUntrusted {
 				t.Fatalf("stay: %s/%s", st, reason)
 			}
 			if d := h.clim.Get(headEntity); d.Mode != "heat" || *d.TargetC != 27 {
@@ -396,8 +402,8 @@ func TestLowerVersionedScheduleIsRefused(t *testing.T) {
 	if h.slot(11).Code != stayCode || h.slot(12).InUse {
 		t.Fatal("enforced the older schedule")
 	}
-	if h.svc.LastReport.ScheduleVersion != 5 {
-		t.Fatalf("reported version %d", h.svc.LastReport.ScheduleVersion)
+	if h.svc.LastReport.ScheduleVersion != 5 || h.svc.LastReport.ScheduleProblem != v1.ScheduleOlder {
+		t.Fatalf("reported version %d, problem %q", h.svc.LastReport.ScheduleVersion, h.svc.LastReport.ScheduleProblem)
 	}
 	h.cp.mu.Lock()
 	defer h.cp.mu.Unlock()
@@ -516,5 +522,136 @@ func TestRunCyclesThroughRemoval(t *testing.T) {
 	}
 	if h.slot(11).Code != stayCode {
 		t.Fatal("after claiming again, the stay's code isn't back")
+	}
+}
+
+func TestScheduleForAnotherHubIsRefusedAndReported(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.claimAndStart()
+	other := testSchedule(9)
+	other.ControllerID = 8
+	other.Stays[0].Code = "135790"
+	h.cp.set(func(c *fakeCP) { c.schedule = other })
+	h.at(accessFrom.Add(time.Hour))
+	h.mustStep()
+	rep := h.svc.LastReport
+	if rep.ScheduleProblem != v1.ScheduleWrongController || rep.ScheduleVersion != 1 {
+		t.Fatalf("problem %q version %d, want %q holding 1", rep.ScheduleProblem, rep.ScheduleVersion, v1.ScheduleWrongController)
+	}
+	if h.slot(11).Code != stayCode {
+		t.Fatalf("slot 11 %+v: the held schedule must still be enforced", h.slot(11))
+	}
+	// Offered a good one again, the problem clears.
+	h.cp.set(func(c *fakeCP) { c.schedule = testSchedule(2) })
+	h.mustStep()
+	if p := h.svc.LastReport.ScheduleProblem; p != "" {
+		t.Fatalf("problem %q after a good schedule", p)
+	}
+}
+
+func eventsOf(r v1.AccessReport, kind string) []v1.AccessEvent {
+	var out []v1.AccessEvent
+	for _, e := range r.Events {
+		if e.Kind == kind {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// A stay's code opening the door is reported once as its first entry; an emergency code every
+// time. Events are kept on disk until a report carrying them is accepted, across a restart.
+func TestEventsAreQueuedUntilAccepted(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.claimAndStart()
+	h.at(t0.Add(time.Hour))
+	h.mustStep() // the stay's code and the emergency code are on the lock
+	if h.slot(11).Code != stayCode {
+		t.Fatalf("slot 11 %+v", h.slot(11))
+	}
+	// Owner's codes and wrong codes open nothing that is reported.
+	h.locks.PutForeign(lockEntity, 2, "777777")
+	h.locks.Press(lockEntity, "777777", h.now)
+	if h.locks.Press(lockEntity, "000000", h.now) {
+		t.Fatal("a wrong code opened the door")
+	}
+
+	h.cp.set(func(c *fakeCP) { c.rejectReports = true })
+	pressed := h.now
+	if !h.locks.Press(lockEntity, stayCode, pressed) {
+		t.Fatal("the stay's code didn't open the door")
+	}
+	period := v1.EmergencyPeriod(h.now, week)
+	if !h.locks.Press(lockEntity, v1.EmergencyCode(emSecret, period, 6), h.now.Add(time.Minute)) {
+		t.Fatal("the emergency code didn't open the door")
+	}
+	h.at(h.now.Add(10 * time.Minute))
+	h.mustStep()
+	first := eventsOf(h.svc.LastReport, v1.AccessEventFirstEntry)
+	em := eventsOf(h.svc.LastReport, v1.AccessEventEmergencyUsed)
+	if len(first) != 1 || first[0].StayID != 100 || first[0].LockID != 10 || !first[0].At.Equal(pressed) || first[0].ID == "" {
+		t.Fatalf("first entry %+v", first)
+	}
+	if len(em) != 1 || em[0].UnitID != 1 || em[0].StayID != 0 || em[0].ID == "" || em[0].ID == first[0].ID {
+		t.Fatalf("emergency %+v", em)
+	}
+	if len(h.svc.LastReport.Events) != 2 {
+		t.Fatalf("events %+v: the owner's slot must not be reported", h.svc.LastReport.Events)
+	}
+
+	// Not accepted: resent, after a restart too, and the stay's second entry isn't a first.
+	h.locks.Press(lockEntity, stayCode, h.now)
+	h.svc = h.newService(nil)
+	must(t, h.ensureClaimed())
+	h.at(h.now.Add(10 * time.Minute))
+	h.mustStep()
+	if got := h.svc.LastReport.Events; len(got) != 2 {
+		t.Fatalf("after a restart: %+v", got)
+	}
+
+	// Accepted: carried once more, then dropped.
+	h.cp.set(func(c *fakeCP) { c.rejectReports = false })
+	h.mustStep()
+	if got := h.svc.LastReport.Events; len(got) != 2 {
+		t.Fatalf("the accepted report: %+v", got)
+	}
+	h.mustStep()
+	if got := h.svc.LastReport.Events; len(got) != 0 {
+		t.Fatalf("after acceptance: %+v", got)
+	}
+	// Still only ever one first entry for the stay.
+	h.locks.Press(lockEntity, stayCode, h.now)
+	h.mustStep()
+	if got := h.svc.LastReport.Events; len(got) != 0 {
+		t.Fatalf("a later entry was reported: %+v", got)
+	}
+}
+
+// A stay with no code and no slots (its unit has no lock) drives heating and cooling and nothing
+// else: no lock is written, and no code is reported for it.
+func TestStayWithoutACodeDrivesClimateOnly(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	sc := testSchedule(1)
+	sc.Stays[0].Code, sc.Stays[0].Slots = "", nil
+	h.cp.set(func(c *fakeCP) { c.schedule = sc })
+	h.claimAndStart()
+	h.at(t0.Add(time.Hour))
+	h.mustStep()
+	for n := 11; n <= 30; n++ {
+		if h.slot(n).InUse {
+			t.Fatalf("slot %d holds %+v", n, h.slot(n))
+		}
+	}
+	if st, _ := codeState(h.svc.LastReport, 100); st != "" {
+		t.Fatalf("a code state %q was reported for a stay with no code", st)
+	}
+	if d := h.clim.Get(headEntity); d.Mode != v1.ClimateHeat || d.TargetC == nil || *d.TargetC != 21 {
+		t.Fatalf("climate %+v, want heat at the occupied 21", d)
+	}
+	if cs := h.svc.LastReport.Climate; len(cs) != 1 || cs[0].Reason != "" {
+		t.Fatalf("climate status %+v", cs)
 	}
 }

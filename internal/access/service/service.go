@@ -32,6 +32,7 @@ const (
 	ClockFile        = "clock.json"         // the last time saved while the clock was trusted
 	ClimateFile      = "climate.json"       // what was last applied to each climate device
 	PendingClearFile = "pending-clear.json" // locks still to be cleared after the hub was removed
+	// EventsFile (events.go): events not yet accepted, and the stays whose first entry was seen.
 )
 
 // Credentials are the access service's own; never the TV agent's.
@@ -237,6 +238,7 @@ func (s *Service) Step(ctx context.Context) error {
 	}
 
 	var fresh time.Time
+	problem := ""
 	resp, err := s.api.AccessSchedule(ctx, have)
 	switch {
 	case isRemoved(err):
@@ -251,8 +253,12 @@ func (s *Service) Step(ctx context.Context) error {
 		if resp.Schedule != nil {
 			next, err := st.Save(*resp.Schedule, s.creds.ControllerID)
 			switch {
-			case errors.Is(err, schedule.ErrOlder), errors.Is(err, schedule.ErrWrongController):
-				log.ErrorContext(ctx, "refused a schedule", "err", err)
+			case errors.Is(err, schedule.ErrOlder):
+				problem = v1.ScheduleOlder
+				log.ErrorContext(ctx, "refused a schedule; enforcing the one held", "err", err)
+			case errors.Is(err, schedule.ErrWrongController):
+				problem = v1.ScheduleWrongController
+				log.ErrorContext(ctx, "refused a schedule; enforcing the one held", "err", err)
 			case err != nil:
 				log.ErrorContext(ctx, "couldn't store the schedule; enforcing it from memory", "err", err)
 				next = resp.Schedule
@@ -276,10 +282,11 @@ func (s *Service) Step(ctx context.Context) error {
 	lres := s.Locks.Pass(ctx, locks.PlanLocks(cur, now, verdict.Trusted), now)
 	cres := s.Climate.Pass(ctx, climate.PlanClimate(cur, now, verdict.Trusted), now)
 	s.saveClimate(ctx)
+	events := s.collectEvents(ctx, cur)
 
 	rep := v1.AccessReport{
-		ServiceVersion: s.Version, ClockTrusted: verdict.Trusted, HubTime: now,
-		Locks: lres.Locks, Codes: lres.Codes, Climate: cres,
+		ServiceVersion: s.Version, ScheduleProblem: problem, ClockTrusted: verdict.Trusted, HubTime: now,
+		Locks: lres.Locks, Codes: lres.Codes, Climate: cres, Events: events,
 	}
 	if cur != nil {
 		rep.ScheduleVersion = cur.Version
@@ -290,7 +297,9 @@ func (s *Service) Step(ctx context.Context) error {
 			return ErrRemoved
 		}
 		log.WarnContext(ctx, "report not delivered", "err", err)
+		return nil
 	}
+	s.eventsAccepted(ctx, events)
 	return nil
 }
 
@@ -340,7 +349,7 @@ func equalApplied(a, b map[int64]climate.Applied) bool {
 }
 
 // HandleRemoved removes every code the service owns from every lock it knows, forgets its
-// credential, schedule and climate record, and leaves the next Run iteration to claim again.
+// credential, schedule, climate record and undelivered events, and leaves the next Run iteration to claim again.
 // Locks it couldn't clear are kept in PendingClearFile and retried on every claim poll and pass,
 // for ever, until read back empty or a new schedule takes the lock over.
 func (s *Service) HandleRemoved(ctx context.Context) {
@@ -355,7 +364,7 @@ func (s *Service) HandleRemoved(ctx context.Context) {
 		}
 	}
 	s.savePending(ctx, s.clear(ctx, pending))
-	for _, f := range []string{CredentialsFile, schedule.File, ClimateFile} {
+	for _, f := range []string{CredentialsFile, schedule.File, ClimateFile, EventsFile} {
 		if err := s.Dir.Remove(f); err != nil {
 			log.ErrorContext(ctx, "couldn't forget", "file", f, "err", err)
 		}

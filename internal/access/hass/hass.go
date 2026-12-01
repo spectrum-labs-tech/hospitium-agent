@@ -12,6 +12,13 @@
 //     class (99), method "get", for the one slot.
 //   - Temperatures are in Home Assistant's configured unit (get_config's
 //     unit_system.temperature); they cross this package's interface in Celsius.
+//   - Keypad unlocks arrive as zwave_js_notification events (subscribe_events): Notification
+//     command class (113), Access Control (type 6), "Keypad unlock operation" (event 6), whose
+//     parameters carry the user id, which is the slot. Whether a given lock sends the user id at
+//     all is unverified; a lock that doesn't produces no events here. The event names a device,
+//     mapped to the lock entity through the entity registry. Unlocks while disconnected are lost.
+//   - It does not implement climate.LimitSetter: no climate device has been chosen whose own
+//     limits Home Assistant exposes.
 //
 // The access token is sent once, in the auth message, and never logged or put in an error.
 package hass
@@ -23,6 +30,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -61,7 +69,22 @@ type Client struct {
 	nextID  int64
 	pending map[int64]chan reply
 	unit    string // "°C" or "°F", per connection
+
+	subConn *websocket.Conn   // the connection the unlock subscription lives on
+	subID   int64             // its id; events carry it
+	unlocks []unlockEvent     // heard, not yet taken
+	devices map[string]string // lock entity -> device id (entity registry)
 }
+
+// unlockEvent is a keypad unlock as heard, before it is mapped to an entity.
+type unlockEvent struct {
+	deviceID string
+	slot     int
+	at       time.Time
+}
+
+// maxUnlocks bounds the unlocks held between two takes; the oldest go first.
+const maxUnlocks = 256
 
 type reply struct {
 	msg message
@@ -76,6 +99,7 @@ type message struct {
 	Error   *Error          `json:"error,omitempty"`
 	Version string          `json:"ha_version,omitempty"`
 	Message string          `json:"message,omitempty"`
+	Event   json.RawMessage `json:"event,omitempty"`
 }
 
 // Close drops the connection.
@@ -105,6 +129,7 @@ func (c *Client) dropLocked(err error) {
 		delete(c.pending, id)
 	}
 	c.unit = ""
+	c.subConn = nil
 }
 
 // connectLocked dials and authenticates. The connection outlives ctx (it serves later calls),
@@ -162,12 +187,26 @@ func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) {
 			delete(c.pending, m.ID)
 			ch <- reply{msg: m}
 		}
+		if m.Type == "event" && c.subConn == conn && m.ID == c.subID {
+			if u, ok := parseUnlock(m.Event); ok {
+				c.unlocks = append(c.unlocks, u)
+				if len(c.unlocks) > maxUnlocks {
+					c.unlocks = c.unlocks[len(c.unlocks)-maxUnlocks:]
+				}
+			}
+		}
 		c.mu.Unlock()
 	}
 }
 
 // call sends one command and waits for its result.
 func (c *Client) call(ctx context.Context, cmd map[string]any) (json.RawMessage, error) {
+	return c.callWith(ctx, cmd, nil)
+}
+
+// callWith is call, running sent (under the client's lock, before the command goes out) with
+// the command's id and connection.
+func (c *Client) callWith(ctx context.Context, cmd map[string]any, sent func(id int64, conn *websocket.Conn)) (json.RawMessage, error) {
 	c.mu.Lock()
 	if c.conn == nil {
 		if err := c.connectLocked(ctx); err != nil {
@@ -181,6 +220,9 @@ func (c *Client) call(ctx context.Context, cmd map[string]any) (json.RawMessage,
 	ch := make(chan reply, 1)
 	c.pending[id] = ch
 	conn := c.conn
+	if sent != nil {
+		sent(id, conn)
+	}
 	c.mu.Unlock()
 
 	if err := wsjson.Write(ctx, conn, cmd); err != nil {
@@ -239,22 +281,31 @@ type EntityState struct {
 	Attributes map[string]any `json:"attributes"`
 }
 
-// State returns one entity, or ok=false when Home Assistant doesn't have it.
-func (c *Client) State(ctx context.Context, entity string) (EntityState, bool, error) {
+// States returns every entity Home Assistant has, by entity id.
+func (c *Client) States(ctx context.Context) (map[string]EntityState, error) {
 	raw, err := c.call(ctx, map[string]any{"type": "get_states"})
 	if err != nil {
-		return EntityState{}, false, err
+		return nil, err
 	}
 	var all []EntityState
 	if err := json.Unmarshal(raw, &all); err != nil {
-		return EntityState{}, false, fmt.Errorf("home assistant: states: %w", err)
+		return nil, fmt.Errorf("home assistant: states: %w", err)
 	}
+	out := make(map[string]EntityState, len(all))
 	for _, s := range all {
-		if s.EntityID == entity {
-			return s, true, nil
-		}
+		out[s.EntityID] = s
 	}
-	return EntityState{}, false, nil
+	return out, nil
+}
+
+// State returns one entity, or ok=false when Home Assistant doesn't have it.
+func (c *Client) State(ctx context.Context, entity string) (EntityState, bool, error) {
+	all, err := c.States(ctx)
+	if err != nil {
+		return EntityState{}, false, err
+	}
+	st, ok := all[entity]
+	return st, ok, nil
 }
 
 // temperatureUnit is Home Assistant's configured unit, fetched once per connection.
@@ -307,23 +358,40 @@ func unavailable(state string) bool {
 
 // ---- locks.Driver ----
 
-func (c *Client) Status(ctx context.Context, entity string) (locks.Info, error) {
-	s, ok, err := c.State(ctx, entity)
+// Status reads the lock, and its battery: the state of batteryEntity when that is set (a sensor
+// reporting a percentage), otherwise the lock's battery_level attribute.
+func (c *Client) Status(ctx context.Context, entity, batteryEntity string) (locks.Info, error) {
+	all, err := c.States(ctx)
 	if err != nil {
 		return locks.Info{}, err
 	}
+	s, ok := all[entity]
 	if !ok || unavailable(s.State) {
 		return locks.Info{}, nil
 	}
 	info := locks.Info{Reachable: true}
-	if b, ok := s.Attributes["battery_level"].(float64); ok {
-		n := int(b)
-		info.BatteryPercent = &n
+	if batteryEntity == "" {
+		if b, ok := s.Attributes["battery_level"].(float64); ok {
+			n := int(b)
+			info.BatteryPercent = &n
+		}
+	} else if b, ok := all[batteryEntity]; ok && !unavailable(b.State) {
+		if v, err := strconv.ParseFloat(b.State, 64); err == nil && v >= 0 && v <= 100 {
+			n := int(math.Round(v))
+			info.BatteryPercent = &n
+		}
 	}
 	return info, nil
 }
 
+// ErrEmptyCode: an empty code is refused before it reaches Home Assistant, where it could clear
+// the slot.
+var ErrEmptyCode = errors.New("refusing to send an empty user code")
+
 func (c *Client) SetCode(ctx context.Context, entity string, slot int, code string) error {
+	if code == "" {
+		return ErrEmptyCode
+	}
 	_, err := c.CallService(ctx, "zwave_js", "set_lock_usercode",
 		map[string]any{"entity_id": entity, "code_slot": slot, "usercode": code}, false)
 	return err
@@ -394,6 +462,120 @@ func parseUsercode(raw json.RawMessage, entity string) (locks.Slot, error) {
 	return locks.Slot{InUse: true, Code: code}, nil
 }
 
+// ---- locks.UnlockSource ----
+
+// Unlocks returns the keypad unlocks heard on the given lock entities since the last call. The
+// first call subscribes; so does the first call after a reconnect.
+func (c *Client) Unlocks(ctx context.Context, entities []string) ([]locks.Unlock, error) {
+	c.mu.Lock()
+	subscribed := c.conn != nil && c.subConn == c.conn
+	c.mu.Unlock()
+	if !subscribed {
+		_, err := c.callWith(ctx, map[string]any{"type": "subscribe_events", "event_type": notificationEvent},
+			func(id int64, conn *websocket.Conn) { c.subID, c.subConn = id, conn })
+		if err != nil {
+			c.mu.Lock()
+			c.subConn = nil // not subscribed: try again on the next call
+			c.mu.Unlock()
+			return nil, fmt.Errorf("home assistant: subscribe to lock events: %w", err)
+		}
+	}
+	byDevice := map[string]string{}
+	for _, e := range entities {
+		id, err := c.deviceOf(ctx, e)
+		if err != nil {
+			return nil, err
+		}
+		if id != "" {
+			byDevice[id] = e
+		}
+	}
+	c.mu.Lock()
+	heard := c.unlocks
+	c.unlocks = nil
+	c.mu.Unlock()
+	var out []locks.Unlock
+	for _, u := range heard {
+		if e, ok := byDevice[u.deviceID]; ok {
+			out = append(out, locks.Unlock{Entity: e, Slot: u.slot, At: u.at})
+		}
+	}
+	return out, nil
+}
+
+// deviceOf is the device behind a lock entity, from the entity registry ("" when it has none).
+func (c *Client) deviceOf(ctx context.Context, entity string) (string, error) {
+	c.mu.Lock()
+	id, ok := c.devices[entity]
+	c.mu.Unlock()
+	if ok {
+		return id, nil
+	}
+	raw, err := c.call(ctx, map[string]any{"type": "config/entity_registry/get", "entity_id": entity})
+	var herr *Error
+	if errors.As(err, &herr) && herr.Code == "not_found" {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var reg struct {
+		DeviceID string `json:"device_id"`
+	}
+	if err := json.Unmarshal(raw, &reg); err != nil {
+		return "", fmt.Errorf("home assistant: entity registry: %w", err)
+	}
+	c.mu.Lock()
+	if c.devices == nil {
+		c.devices = map[string]string{}
+	}
+	c.devices[entity] = reg.DeviceID
+	c.mu.Unlock()
+	return reg.DeviceID, nil
+}
+
+// Z-Wave Notification command class: Access Control, keypad unlock.
+const (
+	notificationEvent = "zwave_js_notification"
+	notificationCC    = 113
+	accessControl     = 6
+	keypadUnlock      = 6
+	keypadUnlockLabel = "Keypad unlock operation"
+)
+
+// parseUnlock reads a zwave_js_notification event, keeping only a keypad unlock that names a
+// user id.
+func parseUnlock(raw json.RawMessage) (unlockEvent, bool) {
+	var ev struct {
+		EventType string    `json:"event_type"`
+		TimeFired time.Time `json:"time_fired"`
+		Data      struct {
+			DeviceID     string         `json:"device_id"`
+			CommandClass int            `json:"command_class"`
+			Type         int            `json:"type"`
+			Event        int            `json:"event"`
+			EventLabel   string         `json:"event_label"`
+			Parameters   map[string]any `json:"parameters"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(raw, &ev) != nil || ev.EventType != notificationEvent {
+		return unlockEvent{}, false
+	}
+	d := ev.Data
+	if d.CommandClass != notificationCC || d.Type != accessControl || (d.Event != keypadUnlock && d.EventLabel != keypadUnlockLabel) {
+		return unlockEvent{}, false
+	}
+	uid, ok := d.Parameters["userId"].(float64)
+	if !ok || uid < 1 || uid != math.Trunc(uid) || d.DeviceID == "" {
+		return unlockEvent{}, false
+	}
+	at := ev.TimeFired.UTC()
+	if ev.TimeFired.IsZero() {
+		at = time.Now().UTC()
+	}
+	return unlockEvent{deviceID: d.DeviceID, slot: int(uid), at: at}, true
+}
+
 // ---- climate.Driver ----
 
 func (c *Client) ReadClimate(ctx context.Context, entity string) (climate.State, error) {
@@ -443,6 +625,7 @@ func (c Climate) Read(ctx context.Context, entity string) (climate.State, error)
 }
 
 var (
-	_ locks.Driver   = (*Client)(nil)
-	_ climate.Driver = Climate{}
+	_ locks.Driver       = (*Client)(nil)
+	_ locks.UnlockSource = (*Client)(nil)
+	_ climate.Driver     = Climate{}
 )

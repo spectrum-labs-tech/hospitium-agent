@@ -104,7 +104,7 @@ func TestGroupNeverGetsOpposingModes(t *testing.T) {
 		Stays: []v1.AccessStay{{StayID: 1, UnitIDs: []int64{2}, CheckIn: t0, CheckOut: t0.Add(48 * time.Hour)}},
 	}
 	ds := climate.PlanClimate(s, t0.Add(time.Hour), true)
-	if ds[0].Mode != v1.ClimateOff || ds[0].Reason != climate.ReasonGroupConflict || ds[1].Mode != v1.ClimateCool {
+	if ds[0].Mode != v1.ClimateOff || ds[0].Reason != v1.ReasonGroupConflict || ds[1].Mode != v1.ClimateCool {
 		t.Fatalf("plans %+v", ds)
 	}
 }
@@ -252,5 +252,143 @@ func TestUnreachableDeviceIsReportedAndLeft(t *testing.T) {
 		if strings.HasPrefix(c, "mode") || strings.HasPrefix(c, "target") {
 			t.Fatalf("wrote to an unreachable device: %s", c)
 		}
+	}
+}
+
+// Each device's report says why it is not as its unit's settings want it, and nothing when it is.
+func TestReportSaysWhy(t *testing.T) {
+	t.Parallel()
+	at := t0.Add(time.Hour) // occupied
+	cases := []struct {
+		name    string
+		edit    func(*v1.AccessSchedule)
+		device  func(*sim.Device)
+		trusted bool
+		want    string
+	}{
+		{"as wanted", nil, nil, true, ""},
+		{"unreachable", nil, func(d *sim.Device) { d.Unreachable = true }, true, v1.ReasonDeviceUnreach},
+		{"a change that doesn't take", nil, func(d *sim.Device) { d.IgnoreWrites = 99 }, true, v1.ReasonChangeNotApplied},
+		{"hard limits upside down", func(s *v1.AccessSchedule) { s.Units[0].Climate.HardMinC = 30 }, nil, true, v1.ReasonSettingsInvalid},
+		{"a mode nobody knows", func(s *v1.AccessSchedule) { s.Units[0].Climate.Mode = "auto" }, nil, true, v1.ReasonSettingsInvalid},
+		{"clock untrusted", nil, nil, false, v1.ReasonClockUntrusted},
+		{"no climate settings: nothing wanted", func(s *v1.AccessSchedule) { s.Units[0].Climate = nil }, nil, true, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			s := schedule(v1.ClimateHeat)
+			if c.edit != nil {
+				c.edit(s)
+			}
+			sc := sim.NewClimate()
+			if c.device != nil {
+				sc.Update("climate.head1", c.device)
+			}
+			st := (&climate.Reconciler{Driver: sc}).Pass(context.Background(), climate.PlanClimate(s, at, c.trusted), at)[0]
+			if st.Reason != c.want {
+				t.Fatalf("reason %q, want %q (%+v)", st.Reason, c.want, st)
+			}
+		})
+	}
+}
+
+func TestGroupConflictIsReported(t *testing.T) {
+	t.Parallel()
+	at := t0.Add(time.Hour)
+	// Two units on one outdoor unit, one heating and one cooling: the planner holds one off.
+	s := &v1.AccessSchedule{
+		Units: []v1.AccessUnit{{UnitID: 1, Climate: settings(v1.ClimateHeat)}, {UnitID: 2, Climate: settings(v1.ClimateCool)}},
+		Climate: []v1.ClimateDevice{
+			{DeviceID: 1, Entity: "climate.a", UnitID: 1, Group: "o"},
+			{DeviceID: 2, Entity: "climate.b", UnitID: 2, Group: "o"},
+		},
+		Stays: []v1.AccessStay{{StayID: 1, UnitIDs: []int64{1, 2}, CheckIn: t0, CheckOut: t0.Add(48 * time.Hour)}},
+	}
+	out := (&climate.Reconciler{Driver: sim.NewClimate()}).Pass(context.Background(), climate.PlanClimate(s, at, true), at)
+	if out[0].Reason != "" || out[1].Reason != v1.ReasonGroupConflict || out[1].Mode != v1.ClimateOff {
+		t.Fatalf("planned conflict: %+v", out)
+	}
+	// One head stuck heating holds its neighbor (same unit, cooling wanted) off: held, reported.
+	s2 := &v1.AccessSchedule{
+		Units: []v1.AccessUnit{{UnitID: 1, Climate: settings(v1.ClimateCool)}},
+		Climate: []v1.ClimateDevice{
+			{DeviceID: 1, Entity: "climate.a", UnitID: 1, Group: "o"},
+			{DeviceID: 2, Entity: "climate.b", UnitID: 1, Group: "o"},
+		},
+		Stays: s.Stays,
+	}
+	sc := sim.NewClimate()
+	sc.Update("climate.a", func(d *sim.Device) { d.Mode = "heat"; d.IgnoreWrites = 99 })
+	out = (&climate.Reconciler{Driver: sc}).Pass(context.Background(), climate.PlanClimate(s2, at, true), at)
+	if out[0].Reason != v1.ReasonChangeNotApplied || out[1].Reason != v1.ReasonGroupConflict {
+		t.Fatalf("held off: %+v", out)
+	}
+}
+
+// onlyDriver hides the simulator's LimitSetter, as a driver without device-held limits.
+type onlyDriver struct{ climate.Driver }
+
+func countPrefix(log []string, prefix string) int {
+	n := 0
+	for _, l := range log {
+		if strings.HasPrefix(l, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+// A device that can hold limits gets the unit's hard limits once, re-checked at each audit and
+// rewritten only when they differ; then even a guest's remote can't leave them.
+func TestDeviceHeldLimits(t *testing.T) {
+	t.Parallel()
+	s := schedule(v1.ClimateHeat)
+	sc := sim.NewClimate()
+	r := &climate.Reconciler{Driver: sc, AuditEvery: time.Hour}
+	run := func(at time.Time) v1.ClimateStatus {
+		return r.Pass(context.Background(), climate.PlanClimate(s, at, true), at)[0]
+	}
+	dev := func() sim.Device { return sc.Get("climate.head1") }
+
+	at := t0.Add(time.Hour)
+	run(at)
+	run(at.Add(time.Minute))
+	if d := dev(); d.Limits == nil || d.Limits.MinC != 10 || d.Limits.MaxC != 27 || countPrefix(d.Log, "limits") != 1 {
+		t.Fatalf("limits %+v, written %d times, want 10..27 once", d.Limits, countPrefix(d.Log, "limits"))
+	}
+	sc.Guest("climate.head1", "heat", 35)
+	if d := dev(); *d.TargetC != 27 {
+		t.Fatalf("the device let a guest set %v past its limit", *d.TargetC)
+	}
+	// Someone widens them on the device: found and put back at the next audit, not before.
+	sc.Update("climate.head1", func(d *sim.Device) { d.Limits = &climate.Limits{MinC: 5, MaxC: 35} })
+	run(at.Add(30 * time.Minute))
+	if d := dev(); d.Limits.MaxC != 35 {
+		t.Fatal("re-read the limits before the audit was due")
+	}
+	run(at.Add(2 * time.Hour))
+	if d := dev(); d.Limits.MaxC != 27 || countPrefix(d.Log, "limits") != 2 {
+		t.Fatalf("after the audit: %+v", d.Limits)
+	}
+	// New hard limits in the schedule are written at once.
+	s.Units[0].Climate.HardMaxC = 26
+	run(at.Add(2*time.Hour + time.Minute))
+	if d := dev(); d.Limits.MaxC != 26 {
+		t.Fatalf("new limits not written: %+v", d.Limits)
+	}
+	// A device that won't take them is reported.
+	sc.Update("climate.head1", func(d *sim.Device) { d.IgnoreWrites = 99 })
+	s.Units[0].Climate.HardMaxC = 25
+	if st := run(at.Add(3 * time.Hour)); st.Reason != v1.ReasonChangeNotApplied {
+		t.Fatalf("refused limits: reason %q", st.Reason)
+	}
+
+	// Without the capability nothing is written, and the hard limits are still kept by the pass.
+	sc2 := sim.NewClimate()
+	r2 := &climate.Reconciler{Driver: onlyDriver{sc2}}
+	r2.Pass(context.Background(), climate.PlanClimate(schedule(v1.ClimateHeat), at, true), at)
+	if d := sc2.Get("climate.head1"); d.Limits != nil || countPrefix(d.Log, "limits") != 0 {
+		t.Fatalf("wrote limits through a driver without them: %+v", d.Log)
 	}
 }

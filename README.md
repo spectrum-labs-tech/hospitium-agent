@@ -52,6 +52,7 @@ binary and the systemd unit, enrolls the hub and starts it.
   script prints.
 - **To update**, run it again with no arguments. The hub keeps its enrollment.
 - `--version vX.Y.Z` installs a particular release.
+- `--access` also installs the [access service](#install-opt-in) (off by default; simulated only so far).
 
 To do it by hand instead: download `hospitium-agent_<version>_linux_<arch>.tar.gz` and
 `checksums.txt` from the release, check the archive with `sha256sum -c`, install the binary to
@@ -115,6 +116,7 @@ hospitium-agent claim-code [--state-dir DIR]
 hospitium-agent run [--server URL] [--local FILE] [--adb PATH] [--interval 45s] [--once] [--simulate] [--debug]
 hospitium-agent check --tv HOST:PORT [--launcher-apk FILE] [--strategy auto] [--reboots N] [--clear PKG,PKG] [--out FILE] [--yes]
 hospitium-agent access --server URL --ha-url WS_URL --ha-token-file FILE [--state-dir DIR] [--claim-secret-file FILE] [--debug]
+hospitium-agent access --simulate [--simulate-fault ignore-set,stale-read,unreachable] [--server URL] [--state-dir DIR] [--claim-secret-file FILE]
 hospitium-agent version
 ```
 
@@ -143,8 +145,9 @@ while a guest is staying**.
 
 > **Nothing here has run against real hardware or a real Home Assistant.** Every behavior below
 > is exercised only by unit tests against a simulator and a fake Home Assistant WebSocket server
-> written for those tests. No lock, thermostat, mini split or Home Assistant installation has been
-> driven by this code. Treat every statement in this section as `[sim]`.
+> written for those tests, and by `--simulate`. No lock, thermostat, mini split or Home Assistant
+> installation has been driven by this code. Treat every statement in this section as `[sim]`.
+> What that leaves unverified is listed [at the end of this section](#not-verified-on-hardware).
 
 `hospitium-agent access` is a second, separate process on the hub. It keeps door-lock codes and
 heating and cooling in step with stays, by driving a local Home Assistant over its WebSocket API.
@@ -157,28 +160,113 @@ hospitium-agent access --server https://hospitium.example.com \
   --claim-secret-file /var/lib/hospitium-agent/claim-secret.json
 ```
 
+`--server`, `--ha-url`, `--ha-token-file` and `--state-dir` default to the environment variables
+`HOSPITIUM_SERVER`, `HOSPITIUM_ACCESS_HA_URL`, `HOSPITIUM_ACCESS_HA_TOKEN_FILE` and
+`HOSPITIUM_ACCESS_STATE_DIR`.
+
 - **Claiming:** with no credential it polls `/v1/access/claim` with the hub's claim secret (the
   one the TV agent made; it is only read) until the owner turns access on.
-- **Every pass** it pulls the schedule (`/v1/access/schedule?have=N`), stores it (a lower version is
-  refused), judges its clock, reconciles locks and climate, and posts a report. With the control
-  plane unreachable it carries on from the stored schedule.
+- **Every pass** it pulls the schedule (`/v1/access/schedule?have=N`), stores it, judges its clock,
+  reconciles locks and climate, and posts a report. With the control plane unreachable it carries
+  on from the stored schedule. A schedule older than the one it holds, or one for another hub, is
+  refused and reported (`schedule_problem`), and the held one stays in force.
 - **Codes** go on a lock only from the stay's access start until its access end, never earlier and
-  never removed earlier. Every store or clear is verified: send, wait, refresh the slot from the
-  lock, read it back, compare. One command at a time per lock. It owns only the emergency and stay
-  slots the schedule names, removes anything in them it can't account for, and never reads,
-  changes or reports any other slot. A lock serving several units takes its emergency codes from
-  the first unit in its list.
+  never removed earlier: a code outlives checkout by the grace the control plane added. Every store
+  or clear is verified: send, wait, refresh the slot from the lock, read it back, compare. One
+  command at a time per lock. It owns only the emergency and stay slots the schedule names,
+  removes anything in them it can't account for, and never reads, changes or reports any other
+  slot. A lock serving several units takes its emergency codes from the first unit in its list.
+- **Empty codes:** a stay with no code and no slots (its unit has no lock, or its code isn't made
+  yet) drives climate only. A slot named with an empty code is never written and never cleared on
+  that stay's account: it is reported failed (`no_code`), and while the stay's access is open the
+  slot is left as it is. No empty code ever reaches a lock.
+- **Reasons:** every code and climate device that isn't as wanted carries the protocol's reason
+  (`lock_unreachable`, `not_confirmed`, `device_unreachable`, `group_conflict`,
+  `change_not_applied`, ...).
+- **Battery:** read from the lock's `battery_entity` when the schedule names one (a sensor
+  reporting a percentage), otherwise from the lock's own `battery_level`.
+- **Events:** a keypad unlock is mapped through the schedule to the code in that slot at that
+  moment: an emergency code gives `emergency_code_used` every time, a stay's code gives
+  `first_entry` once per stay. Events are queued in `events.json` in the state directory, sent in
+  every report, and dropped only after a report carrying them was accepted. Through Home Assistant
+  they come from Z-Wave JS notification events (Access Control, "Keypad unlock operation") whose
+  parameters carry the user id, which is the slot.
 - **Clock:** trusted when synchronized since boot, or with a hardware clock whose time is not
   behind the last time it recorded nor the schedule's server time. Untrusted, it adds nothing,
   removes nothing, and holds climate where it is inside the hard limits.
 - **Climate:** the unit's mode on every device in it, never opposing modes on one outdoor unit,
   setback when vacant, back to the occupied target before the next check-in, guests kept to their
-  range, hard limits always.
+  range, hard limits always. A climate driver that can hold limits on the device itself gets the
+  hard limits written once and read back at every audit; the Home Assistant driver doesn't do this
+  yet (no device has been chosen), so there the limits are enforced by putting targets back on
+  each pass.
 - **Removed hub** (HTTP 410): it removes every code it owns from every lock (retrying a lock it
-  can't reach, for ever), forgets its credential and schedule, and waits to be claimed again.
+  can't reach, for ever), forgets its credential, schedule and undelivered events, and waits to be
+  claimed again.
 
-The Home Assistant token is read from a file and never logged. Home Assistant needs a user able
-to write lock codes, which recent versions limit to administrators.
+The Home Assistant token is read from a file and never logged, and no code is ever logged (log
+lines name the slot and the stay or emergency unit). Home Assistant needs a user able to write lock
+codes, which recent versions limit to administrators.
+
+### Simulated run (`--simulate`)
+
+```bash
+hospitium-agent access --simulate --server https://hospitium.example.com --state-dir ./access-state \
+  --claim-secret-file /var/lib/hospitium-agent/claim-secret.json [--simulate-fault ignore-set,stale-read,unreachable]
+```
+
+`--simulate` runs the whole service (claim, schedule, reconcile, report) against in-memory
+simulated locks and climate devices instead of Home Assistant, so a control plane's end-to-end demo
+can run the real binary with nothing else on the hub. A simulated device is made for each entity
+the schedule names. Every code set, confirmed and removed is logged with its slot and stay. The
+clock is taken as synchronized. `--ha-url` and `--ha-token-file` are not used and are refused.
+
+`--simulate-fault` (tests and demos) puts faults on every simulated lock: `ignore-set` (stores are
+sent and dropped, so they fail verification), `stale-read` (a refresh never reaches the lock, so
+reads show the driver's cache) and `unreachable` (the lock never answers). Simulated behavior is
+modeled on documented behavior and **is not evidence of real-device behavior**.
+
+### Install (opt-in)
+
+The installer leaves the access service out unless asked. With `--access` it also installs it as a
+second unit:
+
+```bash
+sudo install -m 0600 /dev/stdin /root/ha-token   # paste the Home Assistant token, then Ctrl-D
+curl -fsSL https://github.com/spectrum-labs-tech/hospitium-agent/releases/latest/download/install.sh \
+  | sudo sh -s -- --server https://hospitium.example.com --access \
+      --ha-url ws://10.0.50.2:8123/api/websocket --ha-token-file /root/ha-token
+```
+
+- `hospitium-access.service` runs `hospitium-agent access` as its own system user,
+  `hospitium-access`, with its own state directory `/var/lib/hospitium-access` (mode 0700), hardened
+  like the agent's unit.
+- The token is installed as `/etc/hospitium-access/ha-token`, mode 0600, owned by
+  `hospitium-access`. The script refuses a token file everyone can read.
+- The hub's claim secret reaches the service through systemd's `LoadCredential`: systemd reads the
+  agent's `claim-secret.json` as root and gives the service a private copy. The access user gets no
+  permission on any of the agent's files, the agent's state directory is inaccessible to the
+  service, and it can never write the secret. (This needs a systemd with `LoadCredential` and the
+  `%d` specifier, which current Raspberry Pi OS has; not yet tried on a hub.)
+- Without `--server` it reuses the control plane already configured for the access service or the
+  agent. Run it again with `--access` to update both; a run without `--access` updates the agent
+  and leaves the access service as it is.
+
+### Not verified on hardware
+
+- Every lock behavior: that Z-Wave JS's `set_lock_usercode` / `clear_lock_usercode` and the User
+  Code CC `get` refresh behave as the driver assumes, the latency figures the defaults allow for,
+  and how a lock answers a duplicate code.
+- Whether a lock's keypad-unlock notification names the slot (user id) at all, and in which
+  parameter; and whether Home Assistant delivers it as the driver expects. Unlocks while the
+  driver is disconnected from Home Assistant are lost.
+- The battery reading, from the lock or from a separate battery entity.
+- Every climate behavior: mode and target writes, Fahrenheit conversion on a real installation,
+  how mini-split heads on one outdoor unit react to a mode change. Device-held limits exist only in
+  the simulator.
+- The clock judgement on a real Raspberry Pi (with and without a hardware clock).
+- The installed unit on a real hub (CI installs it on a GitHub runner, which proves the unit
+  starts, not that it reaches a lock).
 
 ## State directory
 

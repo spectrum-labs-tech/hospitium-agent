@@ -12,9 +12,10 @@
 //   - locks: the lock planner (schedule, time, trust -> every owned slot's content) and the
 //     reconciler that makes it so through a Driver, verifying every write.
 //   - climate: the climate planner and reconciler over a Driver.
-//   - sim: simulated locks and climate devices that misbehave the ways real ones do, for tests.
+//   - sim: simulated locks and climate devices that misbehave the ways real ones do, for tests and
+//     for `access --simulate`.
 //   - hass: a Driver for both, over Home Assistant's WebSocket API.
-//   - service: the loop (claim, pull, judge the clock, reconcile, report) and its control-plane client.
+//   - service: the loop (claim, pull, judge the clock, reconcile, queue events, report).
 //
 // Nothing here touches a TV, and the TV agent imports none of it (imports_test.go).
 package access

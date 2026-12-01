@@ -3,7 +3,8 @@
 // Package sim simulates door locks and climate devices for tests, including the ways real ones
 // misbehave: a lock that silently ignores a write, a cache that shows what was asked for until the
 // slot is refreshed from the lock, a slow or unreachable lock, a lock that refuses a duplicate
-// code, a code someone put in a slot by hand, and a guest changing a thermostat with its remote.
+// code, a code someone put in a slot by hand, a code typed at the keypad, and a guest changing a
+// thermostat with its remote.
 //
 // Everything here is modeled on documented behavior. It is not evidence of how any real device
 // behaves.
@@ -13,6 +14,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -34,6 +36,10 @@ type Lock struct {
 	IgnoreWrites int
 	// IgnoreAllWrites drops every write.
 	IgnoreAllWrites bool
+	// IgnoreSets drops every store (clears still work).
+	IgnoreSets bool
+	// StaleRefresh makes a refresh change nothing: reads keep showing the cache.
+	StaleRefresh bool
 	// AllowDuplicates turns off refusing a code another slot already holds (on by default, like
 	// many locks).
 	AllowDuplicates bool
@@ -45,11 +51,15 @@ type Lock struct {
 	Log []string
 }
 
-// Locks is a set of simulated locks; it implements locks.Driver. An entity it has never seen is
-// created empty on first use.
+// Locks is a set of simulated locks; it implements locks.Driver and locks.UnlockSource. An
+// entity it has never seen is created empty on first use, then passed to Template.
 type Locks struct {
-	mu    sync.Mutex
-	locks map[string]*Lock
+	// Template, when set, shapes every lock as it is created (faults for a whole run).
+	Template func(*Lock)
+
+	mu      sync.Mutex
+	locks   map[string]*Lock
+	unlocks []locks.Unlock
 }
 
 func NewLocks() *Locks { return &Locks{locks: map[string]*Lock{}} }
@@ -58,9 +68,47 @@ func (s *Locks) get(entity string) *Lock {
 	l := s.locks[entity]
 	if l == nil {
 		l = &Lock{Slots: map[int]locks.Slot{}, Cache: map[int]locks.Slot{}}
+		if s.Template != nil {
+			s.Template(l)
+		}
 		s.locks[entity] = l
 	}
 	return l
+}
+
+// Press types code at the lock's keypad at time at. When a slot on the lock itself holds the code
+// the door opens and the unlock, with that slot, is reported by the next Unlocks. It reports
+// whether the door opened.
+func (s *Locks) Press(entity, code string, at time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l := s.get(entity)
+	if l.Unreachable || code == "" {
+		return false
+	}
+	for n, c := range l.Slots {
+		if c.InUse && c.Code == code {
+			s.unlocks = append(s.unlocks, locks.Unlock{Entity: entity, Slot: n, At: at})
+			return true
+		}
+	}
+	return false
+}
+
+// Unlocks returns the keypad unlocks on entities since the last call.
+func (s *Locks) Unlocks(_ context.Context, entities []string) ([]locks.Unlock, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out, keep []locks.Unlock
+	for _, u := range s.unlocks {
+		if slices.Contains(entities, u.Entity) {
+			out = append(out, u)
+		} else {
+			keep = append(keep, u)
+		}
+	}
+	s.unlocks = keep
+	return out, nil
 }
 
 // Update changes a lock under the simulator's lock.
@@ -120,7 +168,7 @@ func (s *Locks) do(ctx context.Context, entity, what string, f func(*Lock) error
 	return f(s.get(entity))
 }
 
-func (s *Locks) Status(ctx context.Context, entity string) (locks.Info, error) {
+func (s *Locks) Status(ctx context.Context, entity, _ string) (locks.Info, error) {
 	var info locks.Info
 	err := s.do(ctx, entity, "status", func(l *Lock) error {
 		info = locks.Info{Reachable: true, BatteryPercent: l.Battery}
@@ -132,7 +180,7 @@ func (s *Locks) Status(ctx context.Context, entity string) (locks.Info, error) {
 func (s *Locks) SetCode(ctx context.Context, entity string, slot int, code string) error {
 	return s.do(ctx, entity, fmt.Sprintf("set %d", slot), func(l *Lock) error {
 		l.Cache[slot] = locks.Slot{InUse: true, Code: code} // optimistic, like the real cache
-		if l.IgnoreAllWrites {
+		if l.IgnoreAllWrites || l.IgnoreSets {
 			return nil
 		}
 		if l.IgnoreWrites > 0 {
@@ -168,7 +216,9 @@ func (s *Locks) ClearCode(ctx context.Context, entity string, slot int) error {
 
 func (s *Locks) Refresh(ctx context.Context, entity string, slot int) error {
 	return s.do(ctx, entity, fmt.Sprintf("refresh %d", slot), func(l *Lock) error {
-		l.Cache[slot] = l.Slots[slot]
+		if !l.StaleRefresh {
+			l.Cache[slot] = l.Slots[slot]
+		}
 		return nil
 	})
 }
@@ -190,7 +240,10 @@ type Device struct {
 	Unreachable bool
 	// IgnoreWrites silently drops this many of the next writes.
 	IgnoreWrites int
-	Log          []string
+	// Limits, once set, are held by the device: every target, the guest's included, is kept
+	// inside them.
+	Limits *climate.Limits
+	Log    []string
 }
 
 // Climate is a set of simulated climate devices; it implements climate.Driver.
@@ -219,7 +272,7 @@ func (c *Climate) Update(entity string, f func(*Device)) {
 
 // Guest changes a device with its remote: the service only finds out on its next read.
 func (c *Climate) Guest(entity, mode string, targetC float64) {
-	c.Update(entity, func(d *Device) { d.Mode, d.TargetC = mode, &targetC })
+	c.Update(entity, func(d *Device) { d.Mode, d.TargetC = mode, d.held(targetC) })
 }
 
 // Get returns a copy of a device's state.
@@ -262,5 +315,39 @@ func (c *Climate) SetMode(_ context.Context, entity, mode string) error {
 }
 
 func (c *Climate) SetTarget(_ context.Context, entity string, celsius float64) error {
-	return c.write(entity, fmt.Sprintf("target %.1f", celsius), func(d *Device) { d.TargetC = &celsius })
+	return c.write(entity, fmt.Sprintf("target %.1f", celsius), func(d *Device) { d.TargetC = d.held(celsius) })
 }
+
+// held is a target as the device keeps it: inside its own limits, when it holds any.
+func (d *Device) held(c float64) *float64 {
+	if d.Limits != nil {
+		c = min(max(c, d.Limits.MinC), d.Limits.MaxC)
+	}
+	return &c
+}
+
+// ReadLimits returns the limits the device holds (zero when none).
+func (c *Climate) ReadLimits(_ context.Context, entity string) (climate.Limits, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	d := c.get(entity)
+	if d.Unreachable {
+		return climate.Limits{}, ErrUnreachable
+	}
+	if d.Limits == nil {
+		return climate.Limits{}, nil
+	}
+	return *d.Limits, nil
+}
+
+// SetLimits makes the device hold l.
+func (c *Climate) SetLimits(_ context.Context, entity string, l climate.Limits) error {
+	return c.write(entity, fmt.Sprintf("limits %.1f-%.1f", l.MinC, l.MaxC), func(d *Device) { d.Limits = &l })
+}
+
+var (
+	_ locks.Driver        = (*Locks)(nil)
+	_ locks.UnlockSource  = (*Locks)(nil)
+	_ climate.Driver      = (*Climate)(nil)
+	_ climate.LimitSetter = (*Climate)(nil)
+)

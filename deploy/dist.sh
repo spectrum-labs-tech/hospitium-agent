@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
-# Builds a release's files into dist/: one archive per target (binary, unit, README, LICENSE),
+# Builds a release's files into dist/: one archive per target (binary, units, README, LICENSE),
 # install.sh stamped with the version, and checksums.txt. The release workflow publishes dist/;
 # CI installs from it.
 #
@@ -23,7 +23,7 @@ for t in "${targets[@]}"; do
   mkdir -p "$out"
   GOOS=$os GOARCH=$arch GOARM=$arm CGO_ENABLED=0 go build -trimpath \
     -ldflags "-s -w -X main.version=${VERSION}" -o "$out/" ./cmd/hospitium-agent
-  cp LICENSE README.md deploy/hospitium-agent.service "$out/"
+  cp LICENSE README.md deploy/hospitium-agent.service deploy/hospitium-access.service "$out/"
   tar -C build -czf "dist/$(basename "$out").tar.gz" "$(basename "$out")"
 done
 sed "s/__VERSION__/${VERSION}/" deploy/install.sh > dist/install.sh

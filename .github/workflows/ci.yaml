@@ -103,6 +103,29 @@ jobs:
           run
           systemctl is-active hospitium-agent
           test "$code" = "$(sudo -u hospitium env HOSPITIUM_AGENT_STATE_DIR=/var/lib/hospitium-agent hospitium-agent claim-code | head -1)"
+          # Without --access nothing of the access service exists.
+          if id hospitium-access 2>/dev/null || test -e /etc/systemd/system/hospitium-access.service; then
+            echo "an install without --access installed the access service" >&2; exit 1
+          fi
+          # A token file everyone may read is refused.
+          printf 'not-a-real-token\n' > /tmp/ha-token && chmod 644 /tmp/ha-token
+          if run --access --ha-url ws://127.0.0.1:8123/api/websocket --ha-token-file /tmp/ha-token; then
+            echo "accepted a world-readable token file" >&2; exit 1
+          fi
+          # --access: a second unit, its own user, its own token file; the agent keeps running.
+          chmod 600 /tmp/ha-token
+          run --access --ha-url ws://127.0.0.1:8123/api/websocket --ha-token-file /tmp/ha-token
+          sleep 5
+          systemctl is-active hospitium-agent
+          systemctl is-active hospitium-access
+          test "$(systemctl show -p User --value hospitium-access)" = hospitium-access
+          test "$(sudo stat -c '%a %U' /etc/hospitium-access/ha-token)" = "600 hospitium-access"
+          sudo grep -qx "HOSPITIUM_SERVER=https://hospitium.example.com" /etc/hospitium-access/access.env
+          # It reads the claim secret only through systemd's credential, never the agent's files.
+          if sudo -u hospitium-access cat /var/lib/hospitium-agent/claim-secret.json >/dev/null 2>&1; then
+            echo "the access user can read the agent's state directory" >&2; exit 1
+          fi
+          sudo journalctl -u hospitium-access --no-pager | grep -q "hospitium access service starting"
           # A tampered download installs nothing.
           echo tampered >> /tmp/rel/v0.0.0-ci/hospitium-agent_v0.0.0-ci_linux_amd64.tar.gz
           if run; then echo "installed a tampered archive" >&2; exit 1; fi

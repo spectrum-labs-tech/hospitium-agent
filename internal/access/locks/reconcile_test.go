@@ -84,10 +84,10 @@ func TestStoreIsVerifiedAgainstTheLock(t *testing.T) {
 		{"stores and confirms", func(*sim.Lock) {}, v1.CodeConfirmed, "", true},
 		{"one write silently ignored, the retry takes", func(l *sim.Lock) { l.IgnoreWrites = 1 }, v1.CodeConfirmed, "", true},
 		// The cache shows the code (optimistic), so only a refresh finds out it never took.
-		{"every write silently ignored", func(l *sim.Lock) { l.IgnoreAllWrites = true }, v1.CodeFailed, locks.ReasonNotConfirmed, false},
-		{"duplicate of an owner's code is refused", func(l *sim.Lock) { l.Slots[3] = locks.Slot{InUse: true, Code: "482913"} }, v1.CodeFailed, locks.ReasonNotConfirmed, false},
-		{"unreachable", func(l *sim.Lock) { l.Unreachable = true }, v1.CodeFailed, locks.ReasonUnreachable, false},
-		{"slower than the command timeout", func(l *sim.Lock) { l.Latency = 2 * time.Second }, v1.CodeFailed, locks.ReasonUnreachable, false},
+		{"every write silently ignored", func(l *sim.Lock) { l.IgnoreAllWrites = true }, v1.CodeFailed, v1.ReasonNotConfirmed, false},
+		{"duplicate of an owner's code is refused", func(l *sim.Lock) { l.Slots[3] = locks.Slot{InUse: true, Code: "482913"} }, v1.CodeFailed, v1.ReasonNotConfirmed, false},
+		{"unreachable", func(l *sim.Lock) { l.Unreachable = true }, v1.CodeFailed, v1.ReasonLockUnreachable, false},
+		{"slower than the command timeout", func(l *sim.Lock) { l.Latency = 2 * time.Second }, v1.CodeFailed, v1.ReasonLockUnreachable, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -201,7 +201,7 @@ func TestForeignCodeInAnOwnedSlotIsRemoved(t *testing.T) {
 		if c.Slot == 5 {
 			t.Fatal("reported an owner slot")
 		}
-		if c.Slot == 13 && c.StayID == 0 && c.State == v1.CodeRemoved && c.Reason == locks.ReasonUnaccounted {
+		if c.Slot == 13 && c.StayID == 0 && c.State == v1.CodeRemoved && c.Reason == v1.ReasonUnaccountedCode {
 			found = true
 		}
 	}
@@ -265,10 +265,10 @@ func TestUntrustedClockAddsAndRemovesNothing(t *testing.T) {
 	if !l.Slots[11].InUse || !l.Slots[13].InUse || l.Slots[12].InUse {
 		t.Fatal("slots changed with an untrusted clock")
 	}
-	if cs := codeOf(res, 100); cs.State != v1.CodeConfirmed || cs.Reason != locks.ReasonClockUntrusted {
+	if cs := codeOf(res, 100); cs.State != v1.CodeConfirmed || cs.Reason != v1.ReasonClockUntrusted {
 		t.Fatalf("stay 100: %s/%s, want its last state, marked clock_untrusted", cs.State, cs.Reason)
 	}
-	if cs := codeOf(res, 200); cs.State != v1.CodeWaiting || cs.Reason != locks.ReasonClockUntrusted {
+	if cs := codeOf(res, 200); cs.State != v1.CodeWaiting || cs.Reason != v1.ReasonClockUntrusted {
 		t.Fatalf("stay 200: %s/%s", cs.State, cs.Reason)
 	}
 }
@@ -362,5 +362,93 @@ func TestWipeEmptiesEveryOwnedSlot(t *testing.T) {
 	r.Pass(context.Background(), p, t0.Add(3*time.Hour))
 	if u := r.Uncleared(p); len(u) != 1 {
 		t.Fatalf("an unreachable lock can't be known clear: %v", u)
+	}
+}
+
+// codeRecorder is a sim lock that remembers every code it was asked to store.
+type codeRecorder struct {
+	*sim.Locks
+	mu    sync.Mutex
+	codes []string
+}
+
+func (c *codeRecorder) SetCode(ctx context.Context, e string, slot int, code string) error {
+	c.mu.Lock()
+	c.codes = append(c.codes, code)
+	c.mu.Unlock()
+	return c.Locks.SetCode(ctx, e, slot, code)
+}
+
+// A stay whose code arrives empty can't open a slot (nothing is stored, no empty code reaches the
+// lock) and can't clear one (a code already there stays): it is reported failed instead.
+func TestEmptyCodeNeitherOpensNorClears(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		before  *locks.Slot // what slot 11 holds before the empty code arrives
+		wantIn  bool
+		wantErr string
+	}{
+		{"an empty slot stays empty", nil, false, locks.ReasonNoCode},
+		{"the stay's stored code stays", &locks.Slot{InUse: true, Code: "482913"}, true, locks.ReasonNoCode},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			sl := sim.NewLocks()
+			if c.before != nil {
+				sl.Update(entity, func(l *sim.Lock) { l.Slots[11], l.Cache[11] = *c.before, *c.before })
+			}
+			d := &codeRecorder{Locks: sl}
+			r := newRec(d)
+			s := schedule()
+			s.Stays[0].Code = ""
+			for i := range 3 {
+				res := pass(r, s, t0.Add(time.Duration(i+1)*time.Hour), true)
+				if cs := codeOf(res, 100); cs.State != v1.CodeFailed || cs.Reason != c.wantErr {
+					t.Fatalf("pass %d: %s/%s, want failed/%s", i, cs.State, cs.Reason, c.wantErr)
+				}
+			}
+			l := sl.Get(entity)
+			if w := writes(l); len(w) != 0 {
+				t.Fatalf("an empty code wrote to the lock: %v", w)
+			}
+			if got := l.Slots[11]; got.InUse != c.wantIn || (c.wantIn && got.Code != c.before.Code) {
+				t.Fatalf("slot 11 now %+v", got)
+			}
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			for _, code := range d.codes {
+				if code == "" {
+					t.Fatal("an empty code reached the driver")
+				}
+			}
+		})
+	}
+}
+
+// The faults --simulate-fault puts on a simulated lock are caught by verification.
+func TestSimulatedFaultsAreCaught(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name   string
+		fault  func(*sim.Lock)
+		state  string
+		reason string
+	}{
+		{"stores are dropped", func(l *sim.Lock) { l.IgnoreSets = true }, v1.CodeFailed, v1.ReasonNotConfirmed},
+		{"unreachable", func(l *sim.Lock) { l.Unreachable = true }, v1.CodeFailed, v1.ReasonLockUnreachable},
+		{"no fault", func(*sim.Lock) {}, v1.CodeConfirmed, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			sl := sim.NewLocks()
+			sl.Template = c.fault
+			res := pass(newRec(sl), schedule(), t0.Add(time.Hour), true)
+			if cs := codeOf(res, 100); cs.State != c.state || cs.Reason != c.reason {
+				t.Fatalf("%s/%s, want %s/%s", cs.State, cs.Reason, c.state, c.reason)
+			}
+		})
 	}
 }

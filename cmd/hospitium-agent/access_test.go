@@ -7,6 +7,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/spectrum-labs-tech/hospitium-agent/internal/access/climate"
+	"github.com/spectrum-labs-tech/hospitium-agent/internal/access/clock"
+	"github.com/spectrum-labs-tech/hospitium-agent/internal/access/locks"
+	"github.com/spectrum-labs-tech/hospitium-agent/internal/access/service"
+	"github.com/spectrum-labs-tech/hospitium-agent/internal/access/sim"
 )
 
 func TestParseAccessFlags(t *testing.T) {
@@ -34,6 +40,11 @@ func TestParseAccessFlags(t *testing.T) {
 		{"Home Assistant over http", with("--ha-url", "http://10.0.50.2:8123"), "ws://"},
 		{"plain-HTTP control plane", with("--server", "http://hospitium.example"), "non-HTTPS"},
 		{"the TV agent's state directory", with("--state-dir", defaultStateDir()), "TV agent"},
+		{"simulated: no Home Assistant needed", []string{"--server", "https://hospitium.example", "--simulate"}, ""},
+		{"simulated with faults", []string{"--simulate", "--simulate-fault", "ignore-set, stale-read,unreachable"}, ""},
+		{"simulated, but given Home Assistant too", append(with(), "--simulate"), "drop --ha-url"},
+		{"an unknown fault", []string{"--simulate", "--simulate-fault", "ignore-set,on-fire"}, "on-fire"},
+		{"a fault without --simulate", append(with(), "--simulate-fault", "unreachable"), "needs --simulate"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -65,5 +76,32 @@ func TestReadTokenNeverShowsIt(t *testing.T) {
 	}
 	if _, err := readToken(filepath.Join(dir, "missing")); err == nil {
 		t.Fatal("a missing token file must be refused")
+	}
+}
+
+// --simulate drives simulated devices, made as the schedule names them, with every fault asked
+// for on every lock, and a clock taken as synchronized.
+func TestSimulatedWiring(t *testing.T) {
+	t.Parallel()
+	c, err := parseAccessFlags([]string{"--simulate", "--simulate-fault", "ignore-set,unreachable"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &service.Service{Locks: &locks.Reconciler{}, Climate: &climate.Reconciler{}, Clock: clock.System{}}
+	simulated(svc, c.faults)
+	sl, ok := svc.Locks.Driver.(*sim.Locks)
+	if !ok {
+		t.Fatalf("lock driver %T", svc.Locks.Driver)
+	}
+	for _, e := range []string{"lock.front", "lock.any"} {
+		if l := sl.Get(e); !l.IgnoreSets || !l.Unreachable || l.StaleRefresh {
+			t.Fatalf("%s: %+v, want ignore-set and unreachable only", e, l)
+		}
+	}
+	if _, ok := svc.Climate.Driver.(*sim.Climate); !ok {
+		t.Fatalf("climate driver %T", svc.Climate.Driver)
+	}
+	if svc.Clock != (clock.Fixed{Sync: clock.SyncYes}) {
+		t.Fatalf("clock %+v", svc.Clock)
 	}
 }

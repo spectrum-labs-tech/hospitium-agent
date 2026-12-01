@@ -38,11 +38,14 @@ type fakeHA struct {
 	hvac      string
 	calls     []string
 	conns     int
-	dropNext  bool // close the connection instead of answering the next command
+	dropNext  bool             // close the connection instead of answering the next command
+	battery   string           // state of sensor.front_battery
+	subID     any              // the zwave_js_notification subscription's id, once subscribed
+	events    []map[string]any // sent to the subscription after the next answer
 }
 
 func newFakeHA() *fakeHA {
-	return &fakeHA{unit: "°C", slots: map[int]string{}, cache: map[int]string{}, lockState: "locked",
+	return &fakeHA{unit: "°C", slots: map[int]string{}, cache: map[int]string{}, lockState: "locked", battery: "57",
 		hvac: "off", climate: map[string]any{"temperature": 20.0, "current_temperature": 19.5}}
 }
 
@@ -83,6 +86,11 @@ func (f *fakeHA) serve(t *testing.T) *httptest.Server {
 				return
 			}
 			res, herr := f.handle(m)
+			var events []map[string]any
+			if f.subID != nil {
+				events, f.events = f.events, nil
+			}
+			sub := f.subID
 			f.mu.Unlock()
 			out := map[string]any{"id": m["id"], "type": "result", "success": herr == nil}
 			if herr != nil {
@@ -92,6 +100,11 @@ func (f *fakeHA) serve(t *testing.T) *httptest.Server {
 			}
 			if wsjson.Write(ctx, c, out) != nil {
 				return
+			}
+			for _, ev := range events {
+				if wsjson.Write(ctx, c, map[string]any{"id": sub, "type": "event", "event": ev}) != nil {
+					return
+				}
 			}
 		}
 	}))
@@ -107,7 +120,22 @@ func (f *fakeHA) handle(m map[string]any) (any, *Error) {
 		return []any{
 			map[string]any{"entity_id": "lock.front", "state": f.lockState, "attributes": map[string]any{"battery_level": 80.0}},
 			map[string]any{"entity_id": "climate.head", "state": f.hvac, "attributes": f.climate},
+			map[string]any{"entity_id": "sensor.front_battery", "state": f.battery, "attributes": map[string]any{"unit_of_measurement": "%"}},
 		}, nil
+	case "subscribe_events":
+		if m["event_type"] != "zwave_js_notification" {
+			return nil, &Error{Code: "invalid", Message: "unexpected subscription"}
+		}
+		f.subID = m["id"]
+		return nil, nil
+	case "config/entity_registry/get":
+		switch m["entity_id"] {
+		case "lock.front":
+			return map[string]any{"entity_id": "lock.front", "device_id": "dev-front"}, nil
+		case "lock.back":
+			return map[string]any{"entity_id": "lock.back", "device_id": "dev-back"}, nil
+		}
+		return nil, &Error{Code: "not_found", Message: "Entity not found"}
 	case "call_service":
 		d, _ := m["service_data"].(map[string]any)
 		svc := m["domain"].(string) + "." + m["service"].(string)
@@ -119,6 +147,9 @@ func (f *fakeHA) handle(m map[string]any) (any, *Error) {
 		switch svc {
 		case "zwave_js.set_lock_usercode":
 			code := d["usercode"].(string)
+			if code == "" {
+				delete(f.slots, slot) // what an empty code could do to a real lock
+			}
 			f.cache[slot] = code
 			if !f.ignore {
 				f.slots[slot] = code
@@ -171,7 +202,7 @@ func TestAuthRefusedNeverShowsTheToken(t *testing.T) {
 	secret := "wrong-token-must-not-leak"
 	c := &Client{URL: wsURL(srv), Token: secret}
 	defer c.Close()
-	_, err := c.Status(context.Background(), "lock.front")
+	_, err := c.Status(context.Background(), "lock.front", "")
 	if !errors.Is(err, ErrAuth) {
 		t.Fatalf("err = %v, want ErrAuth", err)
 	}
@@ -282,10 +313,10 @@ func TestUnavailableEntitiesAreUnreachable(t *testing.T) {
 	srv := ha.serve(t)
 	cl := &Client{URL: wsURL(srv), Token: token}
 	defer cl.Close()
-	if info, err := cl.Status(context.Background(), "lock.front"); err != nil || info.Reachable {
+	if info, err := cl.Status(context.Background(), "lock.front", ""); err != nil || info.Reachable {
 		t.Fatalf("lock: %+v %v", info, err)
 	}
-	if info, err := cl.Status(context.Background(), "lock.missing"); err != nil || info.Reachable {
+	if info, err := cl.Status(context.Background(), "lock.missing", ""); err != nil || info.Reachable {
 		t.Fatalf("missing lock: %+v %v", info, err)
 	}
 	var d climate.Driver = Climate{cl}
@@ -301,16 +332,16 @@ func TestReconnectsAfterTheConnectionDrops(t *testing.T) {
 	cl := &Client{URL: wsURL(srv), Token: token}
 	defer cl.Close()
 	ctx := context.Background()
-	if _, err := cl.Status(ctx, "lock.front"); err != nil {
+	if _, err := cl.Status(ctx, "lock.front", ""); err != nil {
 		t.Fatal(err)
 	}
 	ha.mu.Lock()
 	ha.dropNext = true
 	ha.mu.Unlock()
-	if _, err := cl.Status(ctx, "lock.front"); err == nil {
+	if _, err := cl.Status(ctx, "lock.front", ""); err == nil {
 		t.Fatal("a dropped connection must fail the call in flight")
 	}
-	if _, err := cl.Status(ctx, "lock.front"); err != nil {
+	if _, err := cl.Status(ctx, "lock.front", ""); err != nil {
 		t.Fatalf("no reconnect: %v", err)
 	}
 	ha.mu.Lock()
@@ -356,5 +387,132 @@ func TestParseUsercode(t *testing.T) {
 				t.Fatalf("got %+v %v, want %+v err=%v", got, err, c.want, c.wantErr)
 			}
 		})
+	}
+}
+
+func TestBatteryFromTheLockOrItsOwnEntity(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		entity  string
+		battery string
+		want    *int
+	}{
+		{"on the lock", "", "57", intp(80)},
+		{"a separate sensor", "sensor.front_battery", "57", intp(57)},
+		{"a separate sensor with a fraction", "sensor.front_battery", "56.6", intp(57)},
+		{"a sensor that is unavailable", "sensor.front_battery", "unavailable", nil},
+		{"a sensor Home Assistant doesn't have", "sensor.missing", "57", nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			ha := newFakeHA()
+			ha.battery = c.battery
+			cl := &Client{URL: wsURL(ha.serve(t)), Token: token}
+			defer cl.Close()
+			info, err := cl.Status(context.Background(), "lock.front", c.entity)
+			if err != nil || !info.Reachable {
+				t.Fatalf("status %+v %v", info, err)
+			}
+			if (info.BatteryPercent == nil) != (c.want == nil) || (c.want != nil && *info.BatteryPercent != *c.want) {
+				t.Fatalf("battery %v, want %v", derefInt(info.BatteryPercent), derefInt(c.want))
+			}
+		})
+	}
+}
+
+func intp(v int) *int { return &v }
+
+func derefInt(p *int) any {
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+func TestEmptyCodeNeverReachesHomeAssistant(t *testing.T) {
+	t.Parallel()
+	ha := newFakeHA()
+	ha.slots[11], ha.cache[11] = "482913", "482913"
+	cl := &Client{URL: wsURL(ha.serve(t)), Token: token}
+	defer cl.Close()
+	if err := cl.SetCode(context.Background(), "lock.front", 11, ""); !errors.Is(err, ErrEmptyCode) {
+		t.Fatalf("err = %v, want ErrEmptyCode", err)
+	}
+	ha.mu.Lock()
+	defer ha.mu.Unlock()
+	if len(ha.calls) != 0 || ha.slots[11] != "482913" {
+		t.Fatalf("calls %v, slot 11 %q", ha.calls, ha.slots[11])
+	}
+}
+
+func notification(device string, event int, label string, params map[string]any) map[string]any {
+	return map[string]any{
+		"event_type": "zwave_js_notification", "time_fired": "2027-01-08T19:04:05.123456+00:00", "origin": "LOCAL",
+		"data": map[string]any{"domain": "zwave_js", "node_id": 7, "device_id": device, "command_class": 113.0,
+			"command_class_name": "Notification", "label": "Access Control", "type": 6.0, "event": float64(event),
+			"event_label": label, "parameters": params},
+	}
+}
+
+// Keypad unlocks come from zwave_js_notification events, mapped to the lock entity through the
+// entity registry. Everything else on the bus is ignored. (The event's shape follows Home
+// Assistant's documentation; no real lock has been seen sending it.)
+func TestKeypadUnlocksFromNotifications(t *testing.T) {
+	t.Parallel()
+	ha := newFakeHA()
+	ha.events = []map[string]any{
+		notification("dev-front", 6, "Keypad unlock operation", map[string]any{"userId": 12.0}),
+		notification("dev-front", 5, "Keypad lock operation", map[string]any{"userId": 12.0}),
+		notification("dev-front", 6, "Keypad unlock operation", map[string]any{}), // no slot named
+		notification("dev-back", 6, "Keypad unlock operation", map[string]any{"userId": 3.0}),
+		notification("dev-other", 6, "Keypad unlock operation", map[string]any{"userId": 4.0}),
+		{"event_type": "state_changed", "data": map[string]any{}},
+	}
+	cl := &Client{URL: wsURL(ha.serve(t)), Token: token}
+	defer cl.Close()
+	ctx := context.Background()
+	var got []locks.Unlock
+	deadline := time.Now().Add(5 * time.Second)
+	for len(got) < 2 && time.Now().Before(deadline) {
+		u, err := cl.Unlocks(ctx, []string{"lock.front", "lock.back", "lock.gone"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, u...)
+		if len(got) < 2 {
+			// Another command lets the fake send what it holds; events arrive after its answer.
+			if _, err := cl.States(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	at := time.Date(2027, 1, 8, 19, 4, 5, 123456000, time.UTC)
+	want := []locks.Unlock{{Entity: "lock.front", Slot: 12, At: at}, {Entity: "lock.back", Slot: 3, At: at}}
+	if len(got) != len(want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i].Entity != want[i].Entity || got[i].Slot != want[i].Slot || !got[i].At.Equal(want[i].At) {
+			t.Fatalf("unlock %d: %+v, want %+v", i, got[i], want[i])
+		}
+	}
+	// Taken once: the next call has nothing.
+	if u, err := cl.Unlocks(ctx, []string{"lock.front"}); err != nil || len(u) != 0 {
+		t.Fatalf("again: %+v %v", u, err)
+	}
+	// After a reconnect it subscribes again.
+	ha.mu.Lock()
+	ha.dropNext, ha.subID = true, nil
+	ha.mu.Unlock()
+	_, _ = cl.States(ctx) // dropped
+	if _, err := cl.Unlocks(ctx, []string{"lock.front"}); err != nil {
+		t.Fatal(err)
+	}
+	ha.mu.Lock()
+	defer ha.mu.Unlock()
+	if ha.subID == nil {
+		t.Fatal("did not subscribe again after reconnecting")
 	}
 }

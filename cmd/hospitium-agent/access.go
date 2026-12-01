@@ -7,14 +7,18 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/spectrum-labs-tech/hospitium-agent/internal/access/climate"
 	"github.com/spectrum-labs-tech/hospitium-agent/internal/access/clock"
 	"github.com/spectrum-labs-tech/hospitium-agent/internal/access/hass"
 	"github.com/spectrum-labs-tech/hospitium-agent/internal/access/locks"
 	"github.com/spectrum-labs-tech/hospitium-agent/internal/access/service"
+	"github.com/spectrum-labs-tech/hospitium-agent/internal/access/sim"
 	"github.com/spectrum-labs-tech/hospitium-agent/internal/claim"
 	"github.com/spectrum-labs-tech/hospitium-agent/internal/client"
 	"github.com/spectrum-labs-tech/hospitium-agent/internal/state"
@@ -23,7 +27,20 @@ import (
 // accessConfig is the access subcommand's flags, parsed and checked.
 type accessConfig struct {
 	server, stateDir, haURL, haTokenFile, claimSecretFile string
-	debug                                                 bool
+	debug, simulate                                       bool
+	faults                                                []string
+}
+
+// Faults --simulate-fault can put on every simulated lock.
+var simulateFaults = map[string]func(*sim.Lock){
+	"ignore-set":  func(l *sim.Lock) { l.IgnoreSets = true },   // stores are sent, never kept
+	"stale-read":  func(l *sim.Lock) { l.StaleRefresh = true }, // a refresh never reaches the lock
+	"unreachable": func(l *sim.Lock) { l.Unreachable = true },  // the lock never answers
+}
+
+func faultNames() string {
+	names := slices.Sorted(maps.Keys(simulateFaults))
+	return strings.Join(names, ", ")
 }
 
 func parseAccessFlags(args []string) (accessConfig, error) {
@@ -32,15 +49,33 @@ func parseAccessFlags(args []string) (accessConfig, error) {
 	fs.StringVar(&c.server, "server", os.Getenv("HOSPITIUM_SERVER"), "control plane URL (https://...)")
 	fs.StringVar(&c.stateDir, "state-dir", envOr("HOSPITIUM_ACCESS_STATE_DIR", "/var/lib/hospitium-access"),
 		"the access service's own state directory (never the TV agent's)")
-	fs.StringVar(&c.haURL, "ha-url", "", "Home Assistant WebSocket URL (ws://host:8123/api/websocket)")
-	fs.StringVar(&c.haTokenFile, "ha-token-file", "", "file holding a Home Assistant long-lived access token")
+	fs.StringVar(&c.haURL, "ha-url", os.Getenv("HOSPITIUM_ACCESS_HA_URL"), "Home Assistant WebSocket URL (ws://host:8123/api/websocket)")
+	fs.StringVar(&c.haTokenFile, "ha-token-file", os.Getenv("HOSPITIUM_ACCESS_HA_TOKEN_FILE"),
+		"file holding a Home Assistant long-lived access token (mode 0600)")
 	fs.StringVar(&c.claimSecretFile, "claim-secret-file", "/var/lib/hospitium-agent/"+claim.SecretFile,
 		"the hub's claim secret, made by the TV agent (read only)")
 	fs.BoolVar(&c.debug, "debug", false, "debug logging")
+	fs.BoolVar(&c.simulate, "simulate", false,
+		"drive in-memory simulated locks and climate devices instead of Home Assistant (demos and tests)")
+	faults := fs.String("simulate-fault", "", "with --simulate, comma-separated faults for every simulated lock: "+faultNames())
 	if err := fs.Parse(args); err != nil {
 		return c, err
 	}
+	for f := range strings.SplitSeq(*faults, ",") {
+		if f = strings.TrimSpace(f); f == "" {
+			continue
+		}
+		if _, ok := simulateFaults[f]; !ok {
+			return c, fmt.Errorf("--simulate-fault: unknown fault %q (known: %s)", f, faultNames())
+		}
+		c.faults = append(c.faults, f)
+	}
 	switch {
+	case len(c.faults) > 0 && !c.simulate:
+		return c, fmt.Errorf("--simulate-fault needs --simulate")
+	case c.simulate && (c.haURL != "" || c.haTokenFile != ""):
+		return c, fmt.Errorf("--simulate drives no Home Assistant: drop --ha-url and --ha-token-file")
+	case c.simulate:
 	case c.haURL == "" || c.haTokenFile == "":
 		return c, fmt.Errorf("--ha-url and --ha-token-file are required")
 	case !strings.HasPrefix(c.haURL, "ws://") && !strings.HasPrefix(c.haURL, "wss://"):
@@ -84,10 +119,6 @@ func access(ctx context.Context, args []string) error {
 		lvl = slog.LevelDebug
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lvl})).With("service", "access")
-	token, err := readToken(c.haTokenFile)
-	if err != nil {
-		return err
-	}
 	sd := state.Dir(c.stateDir)
 	var creds service.Credentials
 	claimed, err := sd.Load(service.CredentialsFile, &creds)
@@ -102,17 +133,46 @@ func access(ctx context.Context, args []string) error {
 	} else if err != nil {
 		log.WarnContext(ctx, "the hub's claim secret is unreadable; it is needed to claim again after a removal", "err", err)
 	}
-	ha := &hass.Client{URL: c.haURL, Token: token, Log: log}
-	defer ha.Close()
 	host, _ := os.Hostname()
 	svc := &service.Service{
 		Dir: sd, Server: c.server, ClaimSecret: secret, Version: version, Hostname: host, Log: log,
 		NewAPI: func(base, tok string) service.API { return client.New(base, tok, version) },
-		Locks: &locks.Reconciler{Driver: ha, Log: log, Settle: locks.DefaultSettle, VerifyReads: locks.DefaultVerifyReads,
+		Locks: &locks.Reconciler{Log: log, Settle: locks.DefaultSettle, VerifyReads: locks.DefaultVerifyReads,
 			Attempts: locks.DefaultAttempts, CommandTimeout: locks.DefaultCommandTimeout, AuditEvery: locks.DefaultAuditEvery},
-		Climate: &climate.Reconciler{Driver: hass.Climate{Client: ha}, Log: log},
+		Climate: &climate.Reconciler{Log: log},
 		Clock:   clock.System{},
 	}
-	log.InfoContext(ctx, "hospitium access service starting", "version", version, "state_dir", c.stateDir)
+	if c.simulate {
+		simulated(svc, c.faults)
+		log.WarnContext(ctx, "SIMULATED: no Home Assistant, no real lock or climate device; the clock is taken as synchronized",
+			"faults", strings.Join(c.faults, ","))
+	} else {
+		token, err := readToken(c.haTokenFile)
+		if err != nil {
+			return err
+		}
+		ha := &hass.Client{URL: c.haURL, Token: token, Log: log}
+		defer ha.Close()
+		svc.Locks.Driver, svc.Climate.Driver = ha, hass.Climate{Client: ha}
+	}
+	log.InfoContext(ctx, "hospitium access service starting", "version", version, "state_dir", c.stateDir,
+		"simulated", c.simulate)
 	return svc.Run(ctx)
+}
+
+// simulated points svc at in-memory simulated locks and climate devices, made for whatever
+// entities the schedule names as it first touches them, with faults on every lock. Simulated
+// devices answer at once, so the reconciler waits only briefly after a write; and since a demo
+// runs wherever it runs, the clock is taken as synchronized rather than judged.
+func simulated(svc *service.Service, faults []string) {
+	sl := sim.NewLocks()
+	sl.Template = func(l *sim.Lock) {
+		for _, f := range faults {
+			simulateFaults[f](l)
+		}
+	}
+	svc.Locks.Driver, svc.Locks.Settle = sl, 100*time.Millisecond
+	svc.Locks.CommandTimeout = 5 * time.Second
+	svc.Climate.Driver = sim.NewClimate()
+	svc.Clock = clock.Fixed{Sync: clock.SyncYes}
 }
