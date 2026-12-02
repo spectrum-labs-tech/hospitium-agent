@@ -4,6 +4,6 @@ go 1.27.4
 
 require (
 	github.com/coder/websocket v1.8.14
-	github.com/spectrum-labs-tech/hospitium-protocol v0.10.0
+	github.com/spectrum-labs-tech/hospitium-protocol v0.11.0
 	golang.org/x/net v0.62.0
 )
