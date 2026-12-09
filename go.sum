@@ -1,5 +1,5 @@
-github.com/coder/websocket v1.8.15 h1:6B2JPeOGlpff2Uz6vOEH1Vzpi0iUz20A+lPVhPHtNUA=
-github.com/coder/websocket v1.8.15/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
+github.com/coder/websocket v1.8.16 h1:3u7G2/C4IF5ncN2CgWFzJDxi6r2YcAkrH4iuhW9Ufwo=
+github.com/coder/websocket v1.8.16/go.mod h1:slZlZ2RCpBuY7SoXP2ua+STdhFHqyi8S9HbNrP06H18=
 github.com/spectrum-labs-tech/hospitium-protocol v0.11.0 h1:UTkzty7gUzu4f87D+2+ZTPvClFfRZ5Ix5sdEkVgOCaQ=
 github.com/spectrum-labs-tech/hospitium-protocol v0.11.0/go.mod h1:WoK0fY0LIOkN2wJKG5Wimfne+APo0nQoCD4Q7Rg8w4I=
 golang.org/x/net v0.63.0 h1:HCoTmNh9EpD1PpK8gBNFY4gcTY4N+KQEO8ylfIKqFJ0=
